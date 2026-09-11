@@ -293,6 +293,105 @@ def test_hf_llama_config_json():
         os.rmdir(tmp_dir)
 
 
+def test_load_safetensors_f16():
+    """磁盘 F16 -> HostTensor F16，值原样。"""
+    tensors = {
+        "embed": np.array([[1.0, 2.0], [3.0, 4.0]], dtype=np.float16),
+        "layer0.w_q": np.array([0.5, -0.25, 1.25, 0.0], dtype=np.float16),
+    }
+    st_path = tempfile.mktemp(suffix=".safetensors")
+    try:
+        write_safetensors_file(st_path, tensors, dtype="F16")
+        loaded = weight_loader_me.load_safetensors(st_path)
+        assert loaded["num_tensors"] == len(tensors)
+        for name, expected in tensors.items():
+            got = loaded["tensors"][name]
+            if got.dtype != np.float16:
+                raise AssertionError(f"f16 dtype mismatch: {name} got={got.dtype}")
+            if not np.array_equal(got, expected):
+                raise AssertionError(f"f16 tensor mismatch: {name}")
+        print("Passed test_load_safetensors_f16")
+    finally:
+        if os.path.exists(st_path):
+            os.remove(st_path)
+
+
+def test_load_safetensors_bf16_to_f16():
+    """磁盘 BF16 -> HostTensor F16。例：1.0/2.0/0.5/-0.25 在两种 16-bit 里都能精确表示。"""
+    values = np.array([[1.0, 2.0], [0.5, -0.25]], dtype=np.float32)
+    st_path = tempfile.mktemp(suffix=".safetensors")
+    try:
+        write_safetensors_file(st_path, {"w": values}, dtype="BF16")
+        loaded = weight_loader_me.load_safetensors(st_path)
+        got = loaded["tensors"]["w"]
+        if got.dtype != np.float16:
+            raise AssertionError(f"bf16->f16 dtype mismatch got={got.dtype}")
+
+        f32 = np.ascontiguousarray(values, dtype=np.float32)
+        bits = (f32.view(np.uint32) >> 16).astype(np.uint16)
+        recon = (bits.astype(np.uint32) << 16).view(np.float32).reshape(values.shape)
+        expected = recon.astype(np.float16)
+        if not np.array_equal(got, expected):
+            raise AssertionError(f"bf16->f16 value mismatch got={got} expected={expected}")
+        print("Passed test_load_safetensors_bf16_to_f16")
+    finally:
+        if os.path.exists(st_path):
+            os.remove(st_path)
+
+
+def test_load_safetensors_hf_llama_f16():
+    """HF 名映射 + lm_head 转置在 F16 上按元素搬，不升成 F32。"""
+    tensors = {
+        "embed": np.array([[1.0, 2.0], [3.0, 4.0]], dtype=np.float32),
+        "final_norm": np.array([0.5, 1.0], dtype=np.float32),
+        "lm_head": np.array([[1.0, 2.0], [3.0, 4.0], [5.0, 6.0]], dtype=np.float32),
+    }
+    tmp_dir = tempfile.mkdtemp(prefix="jj_hf_llama_f16_")
+    st_path = os.path.join(tmp_dir, "model.safetensors")
+    try:
+        hf_tensors = internal_tensors_to_hf_llama_layout(tensors)
+        write_safetensors_file(st_path, hf_tensors, dtype="F16")
+        mapped = weight_loader_me.load_safetensors_hf_llama(st_path)
+        assert mapped["num_tensors"] == len(tensors)
+        for name, exp in tensors.items():
+            got = mapped["tensors"][name]
+            if got.dtype != np.float16:
+                raise AssertionError(f"hf f16 dtype mismatch: {name} got={got.dtype}")
+            if not np.array_equal(got, exp.astype(np.float16)):
+                raise AssertionError(f"hf f16 tensor mismatch: {name}")
+        print("Passed test_load_safetensors_hf_llama_f16")
+    finally:
+        for fname in os.listdir(tmp_dir):
+            os.remove(os.path.join(tmp_dir, fname))
+        os.rmdir(tmp_dir)
+
+
+def test_load_safetensors_rejects_unsupported_dtype():
+    """I8 等非 F32/F16/BF16 必须失败，不能静默当 F32 读。"""
+    import json
+    import struct
+
+    header = json.dumps(
+        {"w": {"dtype": "I8", "shape": [2], "data_offsets": [0, 2]}},
+        separators=(",", ":"),
+    ).encode("utf-8")
+    st_path = tempfile.mktemp(suffix=".safetensors")
+    try:
+        with open(st_path, "wb") as f:
+            f.write(struct.pack("<Q", len(header)))
+            f.write(header)
+            f.write(b"\x01\x02")
+        try:
+            weight_loader_me.load_safetensors(st_path)
+        except RuntimeError:
+            print("Passed test_load_safetensors_rejects_unsupported_dtype")
+            return
+        raise AssertionError("expected load_safetensors to fail on I8")
+    finally:
+        if os.path.exists(st_path):
+            os.remove(st_path)
+
+
 if __name__ == "__main__":
     test_model_config_validate_ok()
     test_model_config_validate_rejects_bad_heads()
@@ -302,3 +401,7 @@ if __name__ == "__main__":
     test_fixture_safetensors_roundtrip()
     test_hf_llama_safetensors_name_map()
     test_hf_llama_config_json()
+    test_load_safetensors_f16()
+    test_load_safetensors_bf16_to_f16()
+    test_load_safetensors_hf_llama_f16()
+    test_load_safetensors_rejects_unsupported_dtype()

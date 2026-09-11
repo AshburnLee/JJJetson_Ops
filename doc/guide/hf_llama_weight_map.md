@@ -59,7 +59,9 @@ model.layers.{i}.post_attention_layernorm.weight    layer{i}.w_post_attention_la
 
 Orin 全局显存大约 4GB。TinyLlama-1.1B 若转成 F32 全量约 4GB+，**放不下**。开发期只切 **1~2 层**。
 
-Loader 只读 **F32** safetensors。HF 仓库里常见 BF16/FP16，导出时必须先转成 F32。
+Loader 可读 **F32 / F16 / BF16** safetensors（BF16 在 host 转成 F16；见 `phase2_lifecycle.md` §6.1）。
+2 层切片回归仍是 **F32** 文件（`models/tinyllama_2layer/`）；整模 Phase A 再走磁盘 BF16/FP16。
+Model `load_weights` 本步仍只吃 F32 HostTensor。
 
 ### 目录（导出脚本写出）
 

@@ -92,7 +92,7 @@ API         weight_loader_load_fixture / weight_loader_load_safetensors /
 - [x] fixture 路径（`config.txt` + `manifest.txt` + `.f32`）；格式说明见 [`doc/guide/fixture_structure.md`](../guide/fixture_structure.md)
 - [ ] **safetensors**（分步；见 roadmap 模块 1）
   - **定位**：safetensors 是真实模型权重的目标格式；当前完成了可读 safetensors + 可验证（步骤 1/2）。真实推理场景需从 HF safetensors + config 加载实际权重（步骤 3/4）。Orin 显存不够全量 TinyLlama F32，用 1~2 layer 切片
-  - [x] 1 — Loader 只读格式（解析 `.safetensors` -> `HostTensor`；`safetensors_reader.cpp`；F32 only）
+  - [x] 1 — Loader 只读格式（解析 `.safetensors` -> `HostTensor`；`safetensors_reader.cpp`；F32 / F16 / BF16->F16，见 §6.1）
   - [x] 2 — fixture roundtrip（fixture 导出 `.safetensors` + `test_fixture_safetensors_roundtrip`）
   - [x] 3 — HF 名映射（`hf_llama_weight_map.cpp` + `load_safetensors_hf_llama`；见 [`doc/guide/hf_llama_weight_map.md`](../guide/hf_llama_weight_map.md)）
   - [ ] 4 — 真模型验证（TinyLlama / 1~2 layer 切片）
@@ -496,7 +496,7 @@ create_engine 一次（按 cfg.max_seq_len / vocab / hidden）
 
 ---
 
-## 6. 模块 — 量化显存（整模进 Orin；计划）
+## 6. 模块 — 量化显存（整模进 Orin）
 
 **目标**：22 层 TinyLlama 权重进 ~3.78GB Orin。先 FP16，不够再 INT8/INT4。
 **账本**：[`../guide/orin_vram_budget.md`](../guide/orin_vram_budget.md)。
@@ -509,6 +509,37 @@ INT4     ~0.55 GB 仅当 FP16 整模仍 OOM
 
 **顺序**：显存探针 -> 图纸 dtype -> FP16 路径（保留 F32 回归）-> 22 层试跑 -> 必要时再量化。
 清单见 **roadmap-phase2.mdc** 模块 6。
+
+### 6.0 Phase A 范围锁
+
+只改**权重** dtype。`hidden` / `logits` / KV / BufferPool 仍 F32。
+不改 `kv_cache`、session 池的元素类型。以后若要 KV FP16，另开一刀，不进 Phase A / B。
+
+两条路径并存：2 层 F32 切片 vs HF logits 继续绿；22 层走 FP16，数值 tol 另开，不共用 `1e-2`。
+
+### 6.1 Loader：磁盘 dtype -> HostTensor（本步已落地）
+
+Loader 仍无 GPU session。`HostTensor.data` 是 `void *`，用 `dtype` 解释。
+
+~~~
+磁盘 JSON dtype     HostTensor.dtype     每元素     做法
+---------------------------------------------------------------
+F32                 WEIGHT_DTYPE_F32     4 B        原样 memcpy
+F16                 WEIGHT_DTYPE_F16     2 B        原样 memcpy
+BF16                WEIGHT_DTYPE_F16     2 B        BF16 bits -> f32 -> IEEE half
+其它（I8 等）        拒绝                 -          load 返回 -1
+~~~
+
+例：磁盘一张 `[2,2]` 的 BF16，bits 对应 `{1.0, 2.0, 0.5, -0.25}`。
+load 之后 `dtype=F16`，`data` 是 8 字节 half，值仍是这四个数（它们在 half 里也能精确表示）。
+
+- 同一文件可以混装（一张 F32、一张 F16）；按 tensor 各自处理。
+- fixture 路径仍只读 `.f32` -> F32（开发回归不动）。
+- HF 名映射 / `lm_head` 2D 转置按元素宽度搬字节，不把 F16 升成 F32。
+- Model `load_weights` **本步仍只吃 F32**；碰到 F16 HostTensor 明确失败。
+  GPU 存 FP16、Linear 吃 FP16 是 Phase A 下一步，不在 Loader。
+
+API helper：`weight_dtype_elem_bytes` / `host_tensor_numel` / `host_tensor_nbytes`（`weight_loader.h`）。
 
 ---
 

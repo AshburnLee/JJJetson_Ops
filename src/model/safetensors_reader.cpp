@@ -346,9 +346,72 @@ static int64_t shape_numel(const std::vector<int64_t> &shape) {
     return numel;
 }
 
+// 磁盘 safetensors dtype -> 每元素字节。F32=4，F16/BF16=2；其它返回 -1。
+static int disk_dtype_elem_bytes(const std::string &dtype) {
+    if (dtype == "F32") {
+        return 4;
+    }
+    if (dtype == "F16" || dtype == "BF16") {
+        return 2;
+    }
+    return -1;
+}
+
+// IEEE float32 bits -> IEEE float16 bits（round-to-nearest-even）。
+// 给 BF16 转 F16 用：先把 BF16 左移 16 位当成 f32，再走这里。
+// 例：f32 1.0 的 bits 是 0x3F800000，输出 half bits 0x3C00（仍是 1.0）。
+static uint16_t float_bits_to_fp16_bits(uint32_t f) {
+    const uint16_t sign = static_cast<uint16_t>((f >> 16) & 0x8000u);
+    const uint32_t abs_bits = f & 0x7fffffffu;
+
+    // NaN / Inf
+    if (abs_bits >= 0x7f800000u) {
+        if (abs_bits > 0x7f800000u) {
+            return static_cast<uint16_t>(sign | 0x7e00u);
+        }
+        return static_cast<uint16_t>(sign | 0x7c00u);
+    }
+    // 溢出到 half Inf（>= 65536）
+    if (abs_bits >= 0x47800000u) {
+        return static_cast<uint16_t>(sign | 0x7c00u);
+    }
+    // 正规数：half 最小正规 2^-14 对应 f32 exp 偏置后 0x38800000
+    if (abs_bits >= 0x38800000u) {
+        uint32_t rounded = abs_bits + 0x00001000u;
+        if ((abs_bits & 0x00002fffu) == 0x00001000u) {
+            // tie：已经是偶数尾数则不进位（round-to-nearest-even）
+            rounded = abs_bits;
+        }
+        const uint16_t half = static_cast<uint16_t>(((rounded - 0x38000000u) >> 13) & 0x7fffu);
+        return static_cast<uint16_t>(sign | half);
+    }
+    // 太小，flush 到 0（权重几乎不会落到 half 非正规）
+    if (abs_bits < 0x33000000u) {
+        return sign;
+    }
+    // half 非正规
+    const int32_t exp = static_cast<int32_t>(abs_bits >> 23);
+    uint32_t mant = (abs_bits & 0x7fffffu) | 0x800000u;
+    const int32_t shift = 113 - exp;
+    uint32_t denorm = mant >> shift;
+    const uint32_t remainder = mant & ((1u << shift) - 1u);
+    const uint32_t halfway = 1u << (shift - 1);
+    if (remainder > halfway || (remainder == halfway && (denorm & 1u) != 0u)) {
+        denorm += 1u;
+    }
+    return static_cast<uint16_t>(sign | denorm);
+}
+
+// 例：BF16 0x3F80 是 1.0；左移 16 位得到 f32 1.0，再转成 half 0x3C00。
+static uint16_t bf16_bits_to_fp16_bits(uint16_t bf16) {
+    const uint32_t f32_bits = static_cast<uint32_t>(bf16) << 16;
+    return float_bits_to_fp16_bits(f32_bits);
+}
+
 static int meta_to_host_tensor(const SafetensorsMeta &meta, const uint8_t *data_blob,
                                size_t data_blob_size, HostTensor *tensor) {
-    if (meta.dtype != "F32") {
+    const int disk_elem = disk_dtype_elem_bytes(meta.dtype);
+    if (disk_elem < 0) {
         std::fprintf(stderr, "safetensors_read_file: unsupported dtype %s for tensor %s\n",
                      meta.dtype.c_str(), meta.name.c_str());
         return -1;
@@ -360,10 +423,14 @@ static int meta_to_host_tensor(const SafetensorsMeta &meta, const uint8_t *data_
     if (numel < 0) {
         return -1;
     }
-    const size_t byte_len = static_cast<size_t>(meta.data_end - meta.data_begin);
-    if (byte_len != static_cast<size_t>(numel) * sizeof(float)) {
+    const size_t disk_bytes = static_cast<size_t>(meta.data_end - meta.data_begin);
+    if (disk_bytes != static_cast<size_t>(numel) * static_cast<size_t>(disk_elem)) {
         return -1;
     }
+
+    const WeightDtype stored_dtype = (meta.dtype == "F32") ? WEIGHT_DTYPE_F32 : WEIGHT_DTYPE_F16;
+    const int stored_elem = weight_dtype_elem_bytes(stored_dtype);
+    const size_t stored_bytes = static_cast<size_t>(numel) * static_cast<size_t>(stored_elem);
 
     std::memset(tensor, 0, sizeof(*tensor));
     tensor->name = duplicate_c_string(meta.name);
@@ -384,34 +451,47 @@ static int meta_to_host_tensor(const SafetensorsMeta &meta, const uint8_t *data_
     for (int i = 0; i < tensor->ndim; ++i) {
         tensor->dims[i] = meta.shape[static_cast<size_t>(i)];
     }
-    tensor->data = static_cast<float *>(std::malloc(byte_len));
+    tensor->data = std::malloc(stored_bytes);
     if (tensor->data == nullptr) {
         free(tensor->name);
         free(tensor->dims);
         return -1;
     }
-    std::memcpy(tensor->data, data_blob + meta.data_begin, byte_len);
-    tensor->dtype = WEIGHT_DTYPE_F32;
+    tensor->dtype = stored_dtype;
+
+    const uint8_t *src = data_blob + meta.data_begin;
+    if (meta.dtype == "BF16") {
+        // 磁盘 2 字节 BF16 -> host 2 字节 IEEE half。例：0x3F80 (1.0) -> 0x3C00 (1.0)。
+        // 用 memcpy 取 src，避免 data_offsets 未对齐时 ARM 上 uint16_t* 别名 UB。
+        uint16_t *fp16_dst = static_cast<uint16_t *>(tensor->data);
+        for (int64_t i = 0; i < numel; ++i) {
+            uint16_t bf16 = 0;
+            std::memcpy(&bf16, src + static_cast<size_t>(i) * 2, sizeof(bf16));
+            fp16_dst[i] = bf16_bits_to_fp16_bits(bf16);
+        }
+    } else {
+        std::memcpy(tensor->data, src, stored_bytes);
+    }
     return 0;
 }
 
 } // namespace
 
-// 读 .safetensors 二进制，解析 header + F32 data blob，产出 HostTensor 表（名称原样，无 HF 映射）。
+// 读 .safetensors 二进制，解析 header + data blob，产出 HostTensor 表（名称原样，无 HF 映射）。
 //
 // Big picture 里它在哪？
 //   weight_loader_load_safetensors() -> [本函数] -> HostTensor[] -> weight_load_result_destroy 释放
 //   本函数 own：calloc 出的 HostTensor 数组及其 name/dims/data；不 own ModelConfig（由 loader 另读
 //   config.txt） 与 weight_loader_load_fixture 对照：fixture 走 manifest.txt + 分散
-//   .f32；本函数走单文件 safetensors 格式 图纸：doc/design/phase2_lifecycle.md §1（WeightLoader
-//   safetensors 步骤 1）
+//   .f32；本函数走单文件 safetensors 格式 图纸：doc/design/phase2_lifecycle.md §6.1
 //
 // 函数内部顺序（逐步）：
-//   例：文件含 2 个 F32 tensor — embed shape [2,2]（16B），layer0.w_q shape [4]（16B）
+//   例：文件含 embed shape [2,2]（F32 16B 或 F16 8B），layer0.w_q shape [4]
 //   step 1. 打开 path，读前 8 字节 LE uint64 -> header_size；校验 file_size >= 8 + header_size
 //   step 2. 读 header_size 字节 JSON -> parse_header_tensors（跳过 __metadata__，收集
 //   dtype/shape/data_offsets） step 3. 读剩余字节 -> data_blob（与 header 里 offsets 相对） step 4.
-//   calloc(metas.size()) HostTensor；逐条 meta_to_host_tensor（仅 F32，memcpy 到 tensor->data）
+//   calloc(metas.size()) HostTensor；逐条 meta_to_host_tensor
+//   （F32/F16 memcpy；BF16 转成 F16；其它 dtype 失败）
 //   step 5. *out_tensors / *out_num_tensors 交给调用方；失败时释放已分配项并返回 -1
 //
 // 调用契约：out_tensors 由调用方 free（经 weight_load_result_destroy）；path/out 指针非空；0 成功 /

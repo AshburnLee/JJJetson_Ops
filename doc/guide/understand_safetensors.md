@@ -28,7 +28,8 @@ JJJetson_Ops/tmp/hf_src/TinyLlama__TinyLlama-1.1B-Chat-v1.0/
 
 - `LlamaForCausalLM`：HuggingFace 里的 Llama 因果语言模型，读前面的 token、预测下一个。Phase 1/2 的 layer 链就是按这个族做的（Pre-LN、RoPE、SwiGLU）。
 - `model_type: llama`：告诉 Loader 按 Llama 的权重名去映射。不是 Mistral MoE，也不是 GPT-2。
-- `torch_dtype: bfloat16`：磁盘上的权重是 BF16。引擎 Loader 目前只吃 F32，切片时必须把每个 tensor 转成 F32。这不是可选项。
+- `torch_dtype: bfloat16`：磁盘上的权重是 BF16。Loader 现在能读 BF16（host 转成 F16，见 `phase2_lifecycle.md` §6.1）。
+  2 层切片回归仍导出 F32，方便和 HF logits 比；整模 Phase A 不再强制先转 F32。
 
 这三行对不上，就不要往下切，也不要往引擎里塞。
 

@@ -10,34 +10,58 @@ from collections.abc import Mapping
 import numpy as np
 
 
-# 测试 helper：把 [名字: ndarray] 字典写成单个 F32 .safetensors 文件（不依赖 HF / safetensors 库）。
+def _f32_to_bf16_bits(arr: np.ndarray) -> np.ndarray:
+    """float32 -> BF16 高 16 位（截断，不四舍五入）。例：1.0 -> 0x3F80。"""
+    f32 = np.ascontiguousarray(arr, dtype=np.float32)
+    return (f32.view(np.uint32) >> 16).astype(np.uint16)
+
+
+def _tensor_blob_and_st_dtype(arr: np.ndarray, dtype: str) -> tuple[bytes, str, tuple[int, ...]]:
+    """按 safetensors JSON dtype 把一张表收成连续字节。"""
+    st_dtype = dtype.upper()
+    if st_dtype == "F32":
+        packed = np.ascontiguousarray(arr, dtype=np.float32)
+        return packed.tobytes(), "F32", tuple(int(d) for d in packed.shape)
+    if st_dtype == "F16":
+        packed = np.ascontiguousarray(arr, dtype=np.float16)
+        return packed.tobytes(), "F16", tuple(int(d) for d in packed.shape)
+    if st_dtype == "BF16":
+        bits = np.ascontiguousarray(_f32_to_bf16_bits(arr))
+        src = np.ascontiguousarray(arr)
+        return bits.tobytes(), "BF16", tuple(int(d) for d in src.shape)
+    raise ValueError(f"unsupported safetensors dtype: {dtype}")
+
+
+# 测试 helper：把 [名字: ndarray] 字典写成单个 .safetensors 文件（不依赖 HF / safetensors 库）。
 #
 # Big picture 里它在哪？
 #   test_weight_loader 先调本函数写出 .safetensors，再调 weight_loader_me.load_safetensors 读回来对比。
 #   C++ 侧走 weight_loader_load_safetensors / safetensors_read_file。
 #   与 write_weight_fixture 对照：fixture 写一整个目录（config + manifest + 多个 .f32）；本函数只写**一个** safetensors 文件。
-#   图纸：doc/guide/fixture_structure.md；phase2 safetensors 步骤 1。
+#   图纸：doc/guide/fixture_structure.md；phase2_lifecycle.md §6.1。
 #
 # 函数内部顺序（逐步）：
-#   例：tensors = {"embed": [2,2] 的 f32 数组, "layer0.w_q": [4] 的 f32 数组}
-#   step 1. 按名字排序，逐个 tensor：先保证是内存连续的 float32，再转成原始字节；
+#   例：tensors = {"embed": [2,2] 的数组, "layer0.w_q": [4] 的数组}，dtype=F32 或 F16 / BF16
+#   step 1. 按名字排序，逐个 tensor：按 dtype 收成连续字节；
 #           同时在 header 字典里登记这张 tensor 叫啥、几维、各维多大、字节落在文件 data 段的哪一段；
 #           这些字节按顺序追加进 data。
 #   step 2. 把 header 字典序列化成 JSON 文本，再编码成 UTF-8 字节串 header_bytes。
 #   step 3. 写文件：先写 8 字节小端整数（JSON 有多长），再写 JSON 本身，最后写 step 1 攒好的 data。
 #
-# 调用契约：只写 F32；JSON key 用内部名（embed、layer0.w_q），不做 HF 映射；不写 __metadata__
-def write_safetensors_file(path: str, tensors: Mapping[str, np.ndarray]) -> None:
-    # step 1：逐个 tensor 登记元数据，并把 float32 原始字节追加到 data
+# 调用契约：dtype 默认 F32（旧单测不用改）；F16 写 IEEE half；BF16 写截断高 16 位。
+# JSON key 用传入的名字（内部名或 HF 名），不做映射；不写 __metadata__
+def write_safetensors_file(
+    path: str, tensors: Mapping[str, np.ndarray], dtype: str = "F32"
+) -> None:
+    # step 1：逐个 tensor 登记元数据，并把原始字节追加到 data
     header: dict[str, object] = {}
     offset = 0
     data = bytearray()
     for name in sorted(tensors.keys()):
-        arr = np.ascontiguousarray(tensors[name], dtype=np.float32)
-        blob = arr.tobytes()
+        blob, st_dtype, shape = _tensor_blob_and_st_dtype(tensors[name], dtype)
         header[name] = {
-            "dtype": "F32",
-            "shape": [int(d) for d in arr.shape],
+            "dtype": st_dtype,
+            "shape": list(shape),
             "data_offsets": [offset, offset + len(blob)],
         }
         data.extend(blob)

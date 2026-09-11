@@ -146,14 +146,6 @@ static int parse_config_file(const fs::path &config_path, ModelConfig *cfg) {
     return model_config_validate(cfg);
 }
 
-static int64_t tensor_numel(const HostTensor *tensor) {
-    int64_t numel = 1;
-    for (int i = 0; i < tensor->ndim; ++i) {
-        numel *= tensor->dims[i];
-    }
-    return numel;
-}
-
 static int load_f32_tensor_file(const fs::path &file_path, HostTensor *tensor) {
     std::ifstream in(file_path, std::ios::binary);
     if (!in.is_open()) {
@@ -166,13 +158,13 @@ static int load_f32_tensor_file(const fs::path &file_path, HostTensor *tensor) {
     }
     in.seekg(0, std::ios::beg);
 
-    const int64_t expected_numel = tensor_numel(tensor);
+    const int64_t expected_numel = host_tensor_numel(tensor);
     const int64_t expected_bytes = expected_numel * static_cast<int64_t>(sizeof(float));
-    if (file_bytes != expected_bytes) {
+    if (expected_numel < 0 || file_bytes != expected_bytes) {
         return -1;
     }
 
-    tensor->data = static_cast<float *>(std::malloc(static_cast<size_t>(expected_bytes)));
+    tensor->data = std::malloc(static_cast<size_t>(expected_bytes));
     if (tensor->data == nullptr) {
         return -1;
     }
@@ -278,6 +270,40 @@ static int parse_manifest_and_load_tensors(const fs::path &fixture_dir, WeightLo
 
 } // namespace
 
+int weight_dtype_elem_bytes(WeightDtype dtype) {
+    switch (dtype) {
+    case WEIGHT_DTYPE_F32:
+        return 4;
+    case WEIGHT_DTYPE_F16:
+        return 2;
+    default:
+        return -1;
+    }
+}
+
+int64_t host_tensor_numel(const HostTensor *tensor) {
+    if (tensor == nullptr || tensor->dims == nullptr || tensor->ndim <= 0) {
+        return -1;
+    }
+    int64_t numel = 1;
+    for (int i = 0; i < tensor->ndim; ++i) {
+        if (tensor->dims[i] <= 0) {
+            return -1;
+        }
+        numel *= tensor->dims[i];
+    }
+    return numel;
+}
+
+size_t host_tensor_nbytes(const HostTensor *tensor) {
+    const int64_t numel = host_tensor_numel(tensor);
+    const int elem = weight_dtype_elem_bytes(tensor != nullptr ? tensor->dtype : WEIGHT_DTYPE_F32);
+    if (numel < 0 || elem <= 0 || tensor == nullptr || tensor->data == nullptr) {
+        return 0;
+    }
+    return static_cast<size_t>(numel) * static_cast<size_t>(elem);
+}
+
 void weight_load_result_init(WeightLoadResult *out) {
     if (out == nullptr) {
         return;
@@ -365,11 +391,12 @@ int weight_loader_load_fixture(const char *path, WeightLoadResult *out) {
 //   图纸：doc/design/phase2_lifecycle.md §1（WeightLoader safetensors 步骤 1 / 4）
 //
 // 函数内部顺序（逐步）：
-//   例：path=/tmp/w.safetensors，内含 embed shape [2,2]、layer0.w_q shape [4]（F32）；
+//   例：path=/tmp/w.safetensors，内含 embed shape [2,2]、layer0.w_q shape [4]（F32 或 F16/BF16）；
 //       同目录可有 config.txt（hidden_size=128 等 11 项）或 HF config.json
 //   step 1. 清空 out，确认 path 是普通文件（不是目录）
 //   step 2. safetensors_read_file(path) -> out->tensors / out->num_tensors（名称为 JSON key，无 HF
-//   映射） step 3. 若 dirname(path)/config.txt 存在则 parse_config_file -> out->config；否则若有
+//   映射；F32 原样，F16 原样，BF16 转成 F16） step 3. 若 dirname(path)/config.txt 存在则
+//   parse_config_file -> out->config；否则若有
 //   config.json 则 hf_llama_parse_config_json；都没有则 config 保持全 0 step 4. 返回
 //   0；任一步失败则 destroy(out) 或留 out 空并返回 -1
 //

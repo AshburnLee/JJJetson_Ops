@@ -51,24 +51,20 @@ static int model_config_matches(const ModelConfig *a, const ModelConfig *b) {
     return 1;
 }
 
-static size_t host_tensor_num_bytes(const HostTensor *tensor) {
-    if (tensor == nullptr || tensor->data == nullptr || tensor->dims == nullptr ||
-        tensor->ndim <= 0) {
-        return 0;
-    }
-    int64_t numel = 1;
-    for (int i = 0; i < tensor->ndim; ++i) {
-        numel *= tensor->dims[i];
-    }
-    return static_cast<size_t>(numel) * sizeof(float);
-}
-
 static int copy_host_tensor_to_device(float *d_dst, size_t dst_bytes, const HostTensor *host_tensor,
                                       const char *name_for_error) {
     if (d_dst == nullptr || host_tensor == nullptr) {
         return -1;
     }
-    const size_t src_bytes = host_tensor_num_bytes(host_tensor);
+    // Phase A 本步：Model 仍只吃 F32。F16 HostTensor 留给下一步 GPU 权重路径。
+    if (host_tensor->dtype != WEIGHT_DTYPE_F32) {
+        std::fprintf(stderr,
+                     "transformer_model_load_weights: %s is not F32; Model FP16 path is not "
+                     "implemented yet\n",
+                     name_for_error != nullptr ? name_for_error : "tensor");
+        return -1;
+    }
+    const size_t src_bytes = host_tensor_nbytes(host_tensor);
     if (src_bytes == 0 || src_bytes != dst_bytes) {
         std::fprintf(stderr, "transformer_model_load_weights: byte mismatch for %s\n",
                      name_for_error != nullptr ? name_for_error : "tensor");

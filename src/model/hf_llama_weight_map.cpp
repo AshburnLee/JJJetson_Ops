@@ -151,7 +151,10 @@ static int host_tensor_clone_1d(const HostTensor *src, HostTensor *dst, const ch
     if (src->ndim != 1) {
         return -1;
     }
-    const size_t byte_len = static_cast<size_t>(src->dims[0]) * sizeof(float);
+    const size_t byte_len = host_tensor_nbytes(src);
+    if (byte_len == 0) {
+        return -1;
+    }
     std::memset(dst, 0, sizeof(*dst));
     dst->name = duplicate_c_string(new_name);
     dst->ndim = 1;
@@ -161,13 +164,13 @@ static int host_tensor_clone_1d(const HostTensor *src, HostTensor *dst, const ch
         return -1;
     }
     dst->dims[0] = src->dims[0];
-    dst->data = static_cast<float *>(std::malloc(byte_len));
+    dst->dtype = src->dtype;
+    dst->data = std::malloc(byte_len);
     if (dst->data == nullptr) {
         host_tensor_free_fields(dst);
         return -1;
     }
     std::memcpy(dst->data, src->data, byte_len);
-    dst->dtype = src->dtype;
     return 0;
 }
 
@@ -184,11 +187,16 @@ static int host_tensor_transpose_2d(const HostTensor *src, HostTensor *dst, cons
     if (src->ndim != 2) {
         return -1;
     }
+    const int elem_bytes = weight_dtype_elem_bytes(src->dtype);
+    if (elem_bytes <= 0) {
+        return -1;
+    }
     const int64_t out_rows = src->dims[0];
     const int64_t in_cols = src->dims[1];
     const int64_t in_rows = in_cols;
     const int64_t out_cols = out_rows;
-    const size_t byte_len = static_cast<size_t>(in_rows * out_cols) * sizeof(float);
+    const size_t byte_len =
+        static_cast<size_t>(in_rows * out_cols) * static_cast<size_t>(elem_bytes);
 
     std::memset(dst, 0, sizeof(*dst));
     dst->name = duplicate_c_string(new_name);
@@ -200,18 +208,26 @@ static int host_tensor_transpose_2d(const HostTensor *src, HostTensor *dst, cons
     }
     dst->dims[0] = in_rows;
     dst->dims[1] = out_cols;
-    dst->data = static_cast<float *>(std::malloc(byte_len));
+    dst->dtype = src->dtype;
+    dst->data = std::malloc(byte_len);
     if (dst->data == nullptr) {
         host_tensor_free_fields(dst);
         return -1;
     }
 
+    // 按元素宽度搬字节，F32 / F16 同一套。
+    // 例：HF lm_head [2,3] = [[a,b,c],[d,e,f]] 转成内部 [3,2] = [[a,d],[b,e],[c,f]]。
+    const char *src_bytes = static_cast<const char *>(src->data);
+    char *dst_bytes = static_cast<char *>(dst->data);
     for (int64_t r = 0; r < out_rows; ++r) {
         for (int64_t c = 0; c < in_cols; ++c) {
-            dst->data[c * out_cols + r] = src->data[r * in_cols + c];
+            const size_t src_off =
+                static_cast<size_t>(r * in_cols + c) * static_cast<size_t>(elem_bytes);
+            const size_t dst_off =
+                static_cast<size_t>(c * out_cols + r) * static_cast<size_t>(elem_bytes);
+            std::memcpy(dst_bytes + dst_off, src_bytes + src_off, static_cast<size_t>(elem_bytes));
         }
     }
-    dst->dtype = src->dtype;
     return 0;
 }
 
@@ -230,14 +246,18 @@ static int host_tensor_copy_as(const HostTensor *src, HostTensor *dst, const cha
         }
         dst->dims[0] = src->dims[0];
         dst->dims[1] = src->dims[1];
-        const size_t byte_len = static_cast<size_t>(src->dims[0] * src->dims[1]) * sizeof(float);
-        dst->data = static_cast<float *>(std::malloc(byte_len));
+        dst->dtype = src->dtype;
+        const size_t byte_len = host_tensor_nbytes(src);
+        if (byte_len == 0) {
+            host_tensor_free_fields(dst);
+            return -1;
+        }
+        dst->data = std::malloc(byte_len);
         if (dst->data == nullptr) {
             host_tensor_free_fields(dst);
             return -1;
         }
         std::memcpy(dst->data, src->data, byte_len);
-        dst->dtype = src->dtype;
         return 0;
     }
     return -1;

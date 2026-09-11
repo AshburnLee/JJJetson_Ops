@@ -6,6 +6,7 @@
 #include <pybind11/stl.h>
 #include <cstring>
 #include <stdexcept>
+#include <string>
 #include <vector>
 
 namespace py = pybind11;
@@ -34,14 +35,24 @@ static py::dict weight_load_result_to_py(const WeightLoadResult &result) {
             throw std::runtime_error("invalid tensor entry in WeightLoadResult");
         }
         std::vector<pybind11::ssize_t> shape(static_cast<size_t>(tensor.ndim));
-        int64_t numel = 1;
         for (int d = 0; d < tensor.ndim; ++d) {
             shape[static_cast<size_t>(d)] = static_cast<pybind11::ssize_t>(tensor.dims[d]);
-            numel *= tensor.dims[d];
         }
-        py::array_t<float> arr(shape);
-        std::memcpy(arr.mutable_data(), tensor.data, static_cast<size_t>(numel) * sizeof(float));
-        tensors[tensor.name] = arr;
+        const size_t nbytes = host_tensor_nbytes(&tensor);
+        if (nbytes == 0) {
+            throw std::runtime_error(std::string("invalid HostTensor bytes: ") + tensor.name);
+        }
+        if (tensor.dtype == WEIGHT_DTYPE_F32) {
+            py::array_t<float> arr(shape);
+            std::memcpy(arr.mutable_data(), tensor.data, nbytes);
+            tensors[tensor.name] = std::move(arr);
+        } else if (tensor.dtype == WEIGHT_DTYPE_F16) {
+            py::array arr(py::dtype("float16"), shape);
+            std::memcpy(arr.mutable_data(), tensor.data, nbytes);
+            tensors[tensor.name] = std::move(arr);
+        } else {
+            throw std::runtime_error(std::string("unsupported HostTensor dtype: ") + tensor.name);
+        }
     }
 
     py::dict out;
