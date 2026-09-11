@@ -2,7 +2,7 @@
 
 实现 C/C++ 模块时：**`.h` 写对外契约，`.cpp` 写实现与可隐藏的内部结构**。与 **对象作用**、**生命周期**、**调用方是否需要触字段** 都有关，但不是 [有生命周期就一定进 `.cpp`] 这么简单。
 
-**相关规范**：`jjjetson-ops-conventions.mdc` §4.6（头文件放哪）；本文属 **design/** 类文档，补充 **同一模块内 `.h` / `.cpp` 各写什么**。
+**相关规范**：`conventions.mdc` §4.6（头文件放哪）；本文属 **design/** 类文档，补充 **同一模块内 `.h` / `.cpp` 各写什么**。
 
 ---
 
@@ -131,4 +131,4 @@ Runner P1  session + 单层权重（Model 未拆前合一）       →  Runner o
 2. 定 **生命周期**：谁 create、谁 destroy、是否 immutable。
 3. 定 **调用方是否触字段**：否 → opaque；是 → POD in header。
 4. `.h` 只放 **稳定契约**；实现细节、parse helper、`static` 函数 → `.cpp`。
-5. 与 **jjjetson-ops-conventions.mdc** §4.1–§4.6 对齐（C API / pybind / 头文件目录）。
+5. 与 **conventions.mdc** §4.1–§4.6 对齐（C API / pybind / 头文件目录）。

@@ -111,4 +111,4 @@ FP16 整模 **不会** 与 F32 ref 逐点对齐；验收先是 **不 OOM + 短 g
 4. 加载 **22 层 FP16**（可由 HF BF16 转），打印显存，短 generate
 5. 若仍放不下 -> INT8/INT4，再测
 
-清单勾选见 **jjjetson-ops-roadmap.mdc** 模块 6。
+清单勾选见 **roadmap-phase2.mdc** 模块 6。

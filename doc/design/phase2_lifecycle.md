@@ -4,9 +4,10 @@ Phase 2 交付的是 单 request 完整生成链（embed → N×Pre-LN block →
 
 **状态**：设计图纸（未实现）。Phase 1 对照：[`phase1_lifecycle.md`](phase1_lifecycle.md)（同目录）。
 
-**组织原则**：Phase 2 按 **实体模块** 划分（Loader | Model | Engine | Sampler）；lifecycle 切面（资源、时序、forward、API）作为 **各模块内实现细节**，不再作为顶层 checklist 维度。落地另两块：**Tokenizer**（引擎外，文本 <-> id）与 **量化显存**（权重 FP16 / INT4，整模进 Orin）。清单与勾选见 roadmap 模块 5 / 6。
+**组织原则**：Phase 2 按 **实体模块** 划分（Loader | Model | Engine | Sampler）；lifecycle 切面（资源、时序、forward、API）作为 **各模块内实现细节**，不再作为顶层 checklist 维度。落地另两块：**Tokenizer**（引擎外，文本 <-> id）与 **量化显存**（权重 FP16 / INT4，整模进 Orin）。清单与勾选见 **roadmap-phase2.mdc** 模块 5 / 6。
 
-**目标**：单 request **加载权重 -> prefill -> decode -> 采样出 token**；多 layer。落地还要文本进出、整模不超 ~4GB。batching / Paged KV 见 roadmap Phase 3。
+**目标**：单 request **加载权重 -> prefill -> decode -> 采样出 token**；多 layer。落地还要文本进出、整模不超 ~4GB。
+Engine **下一目标**（落地后）：多请求合批，见 **roadmap-phase3.mdc** / 待写 `phase3_batching.md`。
 
 ---
 
@@ -507,7 +508,7 @@ INT4     ~0.55 GB 仅当 FP16 整模仍 OOM
 ~~~
 
 **顺序**：显存探针 -> 图纸 dtype -> FP16 路径（保留 F32 回归）-> 22 层试跑 -> 必要时再量化。
-清单见 roadmap 模块 6。
+清单见 **roadmap-phase2.mdc** 模块 6。
 
 ---
 
@@ -516,7 +517,9 @@ INT4     ~0.55 GB 仅当 FP16 整模仍 OOM
 - **MoE FFN**：替换 Model 内 layer FFN 路径
 - **热路径性能**：BufferPool、CUDA Graph、profiling（见 opt-roadmap）
 - **落地模块 6**：量化显存（上节）；模块 5 Tokenizer 已收口
-- **Phase 3**：batching、Paged KV、Radix cache
+- **Phase 3（Engine 下一目标）**：多请求合批 / continuous batching、Paged KV、可选 Radix；
+  细则与 checklist 见 **roadmap-phase3.mdc**（`phase3_batching.md` 待写）。
+  **不是**「开多个 Engine」；那是临时硬扛，业界路径是一套调度合批。
 
 ---
 
@@ -529,6 +532,7 @@ INT4     ~0.55 GB 仅当 FP16 整模仍 OOM
 5. **WeightLoader** — safetensors（1 只读格式 -> 2 fixture roundtrip -> 3 HF 名映射 -> 4 真模型验证）
 6. **落地模块 5**：Tokenizer（文本进出；已收口）
 7. **落地模块 6**：显存账 / 探针 -> FP16 整模 -> 必要时更深量化
-8. **并行**：MoE、Graph
+8. **Phase 3**：多请求合批（Engine 下一主目标；落地后）
+9. **并行**：MoE、Graph
 
 **API 契约**：[`../guide/inference_engine_device_api.md`](../guide/inference_engine_device_api.md)；文本入口 [`../guide/tokenizer_api.md`](../guide/tokenizer_api.md)；显存账 [`../guide/orin_vram_budget.md`](../guide/orin_vram_budget.md)。

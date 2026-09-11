@@ -164,7 +164,7 @@ static void transformer_runner_copy_output(cudaStream_t stream, float *d_hidden_
 //   权重由调用方传入（Runner 自带 d_w_* 或 Model get_layer_weights）；本函数不 own KV，只 append。
 //   layer_idx 指定 KV 写哪一层；**不** 改 cache_len（append 后仍由外层 kv_cache_advance_len）。
 //   对照：这是 Phase 1 block 本体；Engine 用 num_layers 循环调它。
-//   图纸：doc/design/phase1_lifecycle.md §3；buffer 状态表见 jjjetson-ops-transformer-runner.mdc
+//   图纸：doc/design/phase1_lifecycle.md §3；buffer 状态表见 transformer-runner.mdc
 //
 // 内部顺序（例：T=1 decode, cache_len=13, layer_idx=0 -> num_kv_tokens=14, d_pos=[13]）：
 //   INPUT：buffers->d_hidden = h [H,T]；d_residual 将被 memset

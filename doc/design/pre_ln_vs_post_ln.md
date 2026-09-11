@@ -142,6 +142,6 @@ Qwen3 额外特性 (不影响 block 级 Pre-LN 判定)：**QK-Norm** (对 Q/K �
 
 ## 参考
 
-- Roadmap block 定义：`.cursor/rules/jjjetson-ops-roadmap.mdc`
+- Roadmap block 定义：`JJJetson_Ops/.cursor/rules/roadmap-phase1.mdc`（本地，gitignore）
 - RMSNorm device API：[`../guide/rms_norm_device_api.md`](../guide/rms_norm_device_api.md)
 - Runner 集成状态：`src/engine/transformer_runner.h`, `src/engine/transformer_runner.cpp`
