@@ -9,7 +9,9 @@ extern "C" {
 #endif
 
 // TransformerLayerWeights 需要放在 header，因为 Engine 要直接拿 d_w_* 传给 layer 链，
-// 它是对外可见的数据视图，不是内部状态
+// 它是对外可见的数据视图，不是内部状态。
+// d_w_* 是 device 地址；元素类型看 Model.weight_dtype。
+// F32：每个元素 4 字节 float。F16：每个元素 2 字节 IEEE half（不是 float）。
 typedef struct TransformerLayerWeights {
     float *d_w_q;
     float *d_w_k;
@@ -24,12 +26,21 @@ typedef struct TransformerLayerWeights {
 
 typedef struct TransformerModel TransformerModel;
 
-// 骨架：按 ModelConfig 分配 GPU 权重容器与 RopeCosSinCache。
+// 测试入口：固定 F32 权重槽。fixture / 2 层切片回归走这里。
 TransformerModel *transformer_model_create(const ModelConfig *cfg);
 
+// 产品入口：按 weight_dtype 分配权重槽。Orin 整模用 F16；F32 与 create() 等价。
+// 例：F16、hidden=4 的 final_norm 分配 8 字节，不是 16。只接受 F32 / F16。
+TransformerModel *transformer_model_create_with_weight_dtype(const ModelConfig *cfg,
+                                                             WeightDtype weight_dtype);
+
 // Loader 产出 host 权重后 H2D 拷贝至 device buffer；仅可调用一次（immutable）。0 成功，-1 失败。
+// 每张 HostTensor.dtype 必须等于 Model.weight_dtype，否则失败（不升/不降）。
 // model_destroy 须在引用该 Model 的全部 Engine destroy 之后（由调用方保证）。
 int transformer_model_load_weights(TransformerModel *model, const WeightLoadResult *loaded);
+
+// create 时定下的权重元素类型。空指针返回 F32，调用方须先判 model。
+WeightDtype transformer_model_get_weight_dtype(const TransformerModel *model);
 
 int transformer_model_is_weights_loaded(const TransformerModel *model);
 

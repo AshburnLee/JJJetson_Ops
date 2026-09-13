@@ -124,6 +124,7 @@ API         weight_loader_load_fixture / weight_loader_load_safetensors /
 ~~~
 TransformerModel
   ├── ModelConfig
+  ├── weight_dtype        F32（默认）或 F16；create 时定，见 §6.2
   ├── RopeCosSinCache
   ├── LayerWeights[N]     每层 d_w_q … d_w_post
   ├── d_embed             [vocab, hidden]
@@ -536,10 +537,40 @@ load 之后 `dtype=F16`，`data` 是 8 字节 half，值仍是这四个数（它
 - 同一文件可以混装（一张 F32、一张 F16）；按 tensor 各自处理。
 - fixture 路径仍只读 `.f32` -> F32（开发回归不动）。
 - HF 名映射 / `lm_head` 2D 转置按元素宽度搬字节，不把 F16 升成 F32。
-- Model `load_weights` **本步仍只吃 F32**；碰到 F16 HostTensor 明确失败。
-  GPU 存 FP16、Linear 吃 FP16 是 Phase A 下一步，不在 Loader。
 
 API helper：`weight_dtype_elem_bytes` / `host_tensor_numel` / `host_tensor_nbytes`（`weight_loader.h`）。
+
+### 6.2 Model：GPU 存 FP16 权重（本步）
+
+`weight_dtype` 是 **Model 字段**，**create 时定死**，不进 `ModelConfig`（那 11 项仍是结构超参）。
+
+~~~
+transformer_model_create(cfg)                         -> F32（旧路径，默认）
+transformer_model_create_with_weight_dtype(cfg, F16)  -> F16
+~~~
+
+create 按 `numel * elem_bytes(weight_dtype)` 分配权重槽（embed / 各层 `d_w_*` / final_norm / 非 tied 的 lm_head）。
+例：`hidden=2048` 的 `final_norm`，F32 占 8 KiB，F16 占 4 KiB。RoPE cache 仍是算出来的 F32，不是 checkpoint 权重。
+
+load（仍只能成功一次，immutable 不变）cpu 和读到GPU的数据类型要一致：
+
+~~~
+HostTensor.dtype（loader 读到CPU）    Model.weight_dtype（我create 时选定的类型）    结果
+----------------------------------------------------------
+F32                                     F32                        H2D，和以前一样
+F16                                     F16                        H2D，GPU 上就是 half
+F16                                     F32                        失败（不在 GPU 升成 F32）
+F32                                     F16                        失败（不在 H2D 降成 F16）
+混装 / 缺张                              *                         失败
+~~~
+
+`d_w_*` / `d_embed` 指针类型先保持 `float *`：它表示 device 地址。F16 时地址上是 IEEE half，不是 `float`。
+Engine / layer 的 F32 ABI 不动。F16 模型 **禁止** 走现有 F32 Linear / embed / RMSNorm：
+Model 的 embed / lm_head / final_norm forward 直接失败；`ie_create` 也拒 F16。
+算子吃 FP16 权重是 Phase A 下一刀。
+
+由于create_model发生在 读文件之前，并不知道磁盘中权重类型，所以默认是f32. load 时检查loader 读到CPU 与我create 时选定的类型是否相同。
+Python：`create_model(..., weight_dtype="f32"|"f16")`，默认 `"f32"`。
 
 ---
 

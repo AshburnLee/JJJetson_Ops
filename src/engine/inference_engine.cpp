@@ -157,6 +157,11 @@ extern "C" InferenceEngine *ie_create(TransformerModel *model, void *stream_in) 
         std::fprintf(stderr, "ie_create: invalid model config\n");
         return nullptr;
     }
+    if (transformer_model_get_weight_dtype(model) != WEIGHT_DTYPE_F32) {
+        std::fprintf(stderr,
+                     "ie_create: FP16 model weights need Linear FP16 path (not implemented)\n");
+        return nullptr;
+    }
 
     // 最外层组件：Engine session（stream / cublas / KV / FA staging）。不拆子分配。
     name_engine_thread();

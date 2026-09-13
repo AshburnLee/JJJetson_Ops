@@ -12,6 +12,27 @@
 
 namespace py = pybind11;
 
+static WeightDtype parse_weight_dtype(const std::string &name) {
+    if (name == "f32" || name == "F32" || name == "float32") {
+        return WEIGHT_DTYPE_F32;
+    }
+    if (name == "f16" || name == "F16" || name == "float16" || name == "fp16") {
+        return WEIGHT_DTYPE_F16;
+    }
+    throw std::invalid_argument("unknown weight_dtype: " + name);
+}
+
+static const char *weight_dtype_name(WeightDtype dtype) {
+    switch (dtype) {
+    case WEIGHT_DTYPE_F32:
+        return "f32";
+    case WEIGHT_DTYPE_F16:
+        return "f16";
+    default:
+        return "unknown";
+    }
+}
+
 PYBIND11_MODULE(transformer_model_me, m) {
     m.doc() = "TransformerModel: immutable GPU weights container";
 
@@ -19,7 +40,8 @@ PYBIND11_MODULE(transformer_model_me, m) {
         "create_model",
         [](int hidden_size, int intermediate_size, int num_layers, int num_q_heads,
            int num_kv_heads, int head_dim, int vocab_size, int max_seq_len, float freq_base,
-           float rms_norm_epsilon, int tie_word_embeddings) -> uintptr_t {
+           float rms_norm_epsilon, int tie_word_embeddings,
+           const std::string &weight_dtype) -> uintptr_t {
             ModelConfig cfg{};
             cfg.hidden_size = hidden_size;
             cfg.intermediate_size = intermediate_size;
@@ -33,7 +55,8 @@ PYBIND11_MODULE(transformer_model_me, m) {
             cfg.rms_norm_epsilon = rms_norm_epsilon;
             cfg.tie_word_embeddings = tie_word_embeddings;
 
-            TransformerModel *model = transformer_model_create(&cfg);
+            TransformerModel *model =
+                transformer_model_create_with_weight_dtype(&cfg, parse_weight_dtype(weight_dtype));
             if (model == nullptr) {
                 throw std::runtime_error("transformer_model_create failed");
             }
@@ -42,7 +65,7 @@ PYBIND11_MODULE(transformer_model_me, m) {
         py::arg("hidden_size"), py::arg("intermediate_size"), py::arg("num_layers"),
         py::arg("num_q_heads"), py::arg("num_kv_heads"), py::arg("head_dim"), py::arg("vocab_size"),
         py::arg("max_seq_len"), py::arg("freq_base") = 10000.f, py::arg("rms_norm_epsilon") = 1e-5f,
-        py::arg("tie_word_embeddings") = 0);
+        py::arg("tie_word_embeddings") = 0, py::arg("weight_dtype") = "f32");
 
     m.def(
         "destroy_model",
@@ -75,6 +98,15 @@ PYBIND11_MODULE(transformer_model_me, m) {
             const TransformerModel *model =
                 reinterpret_cast<const TransformerModel *>(model_handle);
             return transformer_model_is_weights_loaded(model) == 1;
+        },
+        py::arg("model_handle"));
+
+    m.def(
+        "get_weight_dtype",
+        [](uintptr_t model_handle) {
+            const TransformerModel *model =
+                reinterpret_cast<const TransformerModel *>(model_handle);
+            return std::string(weight_dtype_name(transformer_model_get_weight_dtype(model)));
         },
         py::arg("model_handle"));
 
@@ -116,7 +148,8 @@ PYBIND11_MODULE(transformer_model_me, m) {
         "Test wrapper: host I/O around load_safetensors_hf_llama then "
         "transformer_model_load_weights");
 
-    auto read_device_floats = [](const float *d_ptr, const std::vector<ssize_t> &shape) {
+    auto read_device_weights = [](const float *d_ptr, const std::vector<ssize_t> &shape,
+                                  WeightDtype dtype) {
         if (d_ptr == nullptr) {
             throw std::runtime_error("null device pointer");
         }
@@ -124,13 +157,27 @@ PYBIND11_MODULE(transformer_model_me, m) {
         for (ssize_t dim : shape) {
             numel *= dim;
         }
-        py::array_t<float> out(shape);
-        const size_t bytes = static_cast<size_t>(numel) * sizeof(float);
-        cudaError_t err = cudaMemcpy(out.mutable_data(), d_ptr, bytes, cudaMemcpyDeviceToHost);
+        const int elem_bytes = weight_dtype_elem_bytes(dtype);
+        if (elem_bytes <= 0) {
+            throw std::runtime_error("unsupported weight dtype");
+        }
+        const size_t bytes = static_cast<size_t>(numel) * static_cast<size_t>(elem_bytes);
+        if (dtype == WEIGHT_DTYPE_F32) {
+            py::array_t<float> out(shape);
+            const cudaError_t err =
+                cudaMemcpy(out.mutable_data(), d_ptr, bytes, cudaMemcpyDeviceToHost);
+            if (err != cudaSuccess) {
+                throw std::runtime_error(cudaGetErrorString(err));
+            }
+            return py::object(std::move(out));
+        }
+        py::array out(py::dtype("float16"), shape);
+        const cudaError_t err =
+            cudaMemcpy(out.mutable_data(), d_ptr, bytes, cudaMemcpyDeviceToHost);
         if (err != cudaSuccess) {
             throw std::runtime_error(cudaGetErrorString(err));
         }
-        return out;
+        return py::object(std::move(out));
     };
 
     auto layer_weight_device_ptr = [](const TransformerLayerWeights *layer,
@@ -178,7 +225,8 @@ PYBIND11_MODULE(transformer_model_me, m) {
             }
             const TransformerLayerWeights *layer =
                 transformer_model_get_layer_weights(model, layer_idx);
-            return read_device_floats(layer_weight_device_ptr(layer, "w_q"), {q_dim, hidden_size});
+            return read_device_weights(layer_weight_device_ptr(layer, "w_q"), {q_dim, hidden_size},
+                                       transformer_model_get_weight_dtype(model));
         },
         py::arg("model_handle"), py::arg("layer_idx"), py::arg("q_dim"), py::arg("hidden_size"));
 
@@ -200,7 +248,7 @@ PYBIND11_MODULE(transformer_model_me, m) {
             if (d_ptr == nullptr) {
                 throw std::runtime_error("unknown layer weight suffix: " + suffix);
             }
-            return read_device_floats(d_ptr, shape);
+            return read_device_weights(d_ptr, shape, transformer_model_get_weight_dtype(model));
         },
         py::arg("model_handle"), py::arg("layer_idx"), py::arg("suffix"), py::arg("shape"),
         "Test only: D2H one layer weight tensor (row-major shape as in fixture)");
@@ -223,7 +271,7 @@ PYBIND11_MODULE(transformer_model_me, m) {
             } else {
                 throw std::runtime_error("unknown global weight name: " + name);
             }
-            return read_device_floats(d_ptr, shape);
+            return read_device_weights(d_ptr, shape, transformer_model_get_weight_dtype(model));
         },
         py::arg("model_handle"), py::arg("name"), py::arg("shape"),
         "Test only: D2H embed / lm_head / final_norm (row-major shape as in fixture)");

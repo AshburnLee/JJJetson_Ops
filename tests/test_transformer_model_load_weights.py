@@ -126,7 +126,114 @@ def test_load_weights_from_safetensors_hf_llama():
         os.rmdir(tmp_dir)
 
 
+def test_load_weights_f16_h2d():
+    """create F16 + 磁盘 F16 -> GPU half，D2H 与 host 一致。"""
+    tensors_f32 = _fixture_tensors()
+    tensors_f16 = {name: arr.astype(np.float16) for name, arr in tensors_f32.items()}
+    cfg = _tiny_config()
+    tmp_dir = tempfile.mkdtemp(prefix="jj_model_st_f16_")
+    st_path = os.path.join(tmp_dir, "model.safetensors")
+    handle = transformer_model_me.create_model(**cfg, weight_dtype="f16")
+    try:
+        write_safetensors_file(
+            st_path, internal_tensors_to_hf_llama_layout(tensors_f32), dtype="F16"
+        )
+        write_hf_llama_config_json(os.path.join(tmp_dir, "config.json"), cfg)
+        assert transformer_model_me.get_weight_dtype(handle) == "f16"
+        assert not transformer_model_me.is_weights_loaded(handle)
+        transformer_model_me.load_weights_from_safetensors_hf_llama(handle, st_path)
+        assert transformer_model_me.is_weights_loaded(handle)
+
+        got_w_q = transformer_model_me.read_layer_w_q_host(handle, 0, Q_DIM, HIDDEN_SIZE)
+        if got_w_q.dtype != np.float16:
+            raise AssertionError(f"F16 H2D dtype mismatch got={got_w_q.dtype}")
+        if not np.array_equal(got_w_q, tensors_f16["layer0.w_q"]):
+            raise AssertionError("F16 d_w_q mismatch after H2D")
+        got_embed = transformer_model_me.read_global_weight_host(
+            handle, "embed", [VOCAB_SIZE, HIDDEN_SIZE]
+        )
+        if not np.array_equal(got_embed, tensors_f16["embed"]):
+            raise AssertionError("F16 embed mismatch after H2D")
+        print("Passed test_load_weights_f16_h2d")
+    finally:
+        transformer_model_me.destroy_model(handle)
+        for fname in os.listdir(tmp_dir):
+            os.remove(os.path.join(tmp_dir, fname))
+        os.rmdir(tmp_dir)
+
+
+def test_load_weights_rejects_dtype_mismatch():
+    """F32 Model 拒 F16 host；F16 Model 拒 F32 fixture。不升不降。"""
+    tensors = _fixture_tensors()
+    cfg = _tiny_config()
+    tmp_dir = tempfile.mkdtemp(prefix="jj_model_dtype_mismatch_")
+    st_path = os.path.join(tmp_dir, "model.safetensors")
+    f32_handle = transformer_model_me.create_model(**cfg)
+    f16_handle = transformer_model_me.create_model(**cfg, weight_dtype="f16")
+    fixture_dir = os.path.join(tmp_dir, "fixture")
+    try:
+        write_safetensors_file(st_path, internal_tensors_to_hf_llama_layout(tensors), dtype="F16")
+        write_hf_llama_config_json(os.path.join(tmp_dir, "config.json"), cfg)
+        try:
+            transformer_model_me.load_weights_from_safetensors_hf_llama(f32_handle, st_path)
+        except RuntimeError:
+            pass
+        else:
+            raise AssertionError("expected F32 model to reject F16 host tensors")
+
+        write_weight_fixture(fixture_dir, cfg, tensors)
+        try:
+            transformer_model_me.load_weights_from_fixture(f16_handle, fixture_dir)
+        except RuntimeError:
+            print("Passed test_load_weights_rejects_dtype_mismatch")
+            return
+        raise AssertionError("expected F16 model to reject F32 fixture")
+    finally:
+        transformer_model_me.destroy_model(f32_handle)
+        transformer_model_me.destroy_model(f16_handle)
+        for root, dirs, files in os.walk(tmp_dir, topdown=False):
+            for fname in files:
+                os.remove(os.path.join(root, fname))
+            for dname in dirs:
+                os.rmdir(os.path.join(root, dname))
+        os.rmdir(tmp_dir)
+
+
+def test_load_weights_f16_immutable_and_no_forward():
+    """F16 仍只能 load 一次；现有 F32 embed 路径必须失败。"""
+    tensors = _fixture_tensors()
+    cfg = _tiny_config()
+    tmp_dir = tempfile.mkdtemp(prefix="jj_model_f16_immut_")
+    st_path = os.path.join(tmp_dir, "model.safetensors")
+    handle = transformer_model_me.create_model(**cfg, weight_dtype="f16")
+    try:
+        write_safetensors_file(st_path, internal_tensors_to_hf_llama_layout(tensors), dtype="F16")
+        write_hf_llama_config_json(os.path.join(tmp_dir, "config.json"), cfg)
+        transformer_model_me.load_weights_from_safetensors_hf_llama(handle, st_path)
+        try:
+            transformer_model_me.load_weights_from_safetensors_hf_llama(handle, st_path)
+        except RuntimeError:
+            pass
+        else:
+            raise AssertionError("expected RuntimeError on second F16 load")
+
+        try:
+            transformer_model_me.embed_forward_host(handle, np.array([1, 2], dtype=np.int32), 2)
+        except RuntimeError:
+            print("Passed test_load_weights_f16_immutable_and_no_forward")
+            return
+        raise AssertionError("expected F16 embed_forward to fail until Linear FP16 lands")
+    finally:
+        transformer_model_me.destroy_model(handle)
+        for fname in os.listdir(tmp_dir):
+            os.remove(os.path.join(tmp_dir, fname))
+        os.rmdir(tmp_dir)
+
+
 if __name__ == "__main__":
     test_load_weights_from_fixture()
     test_load_weights_immutable()
     test_load_weights_from_safetensors_hf_llama()
+    test_load_weights_f16_h2d()
+    test_load_weights_rejects_dtype_mismatch()
+    test_load_weights_f16_immutable_and_no_forward()

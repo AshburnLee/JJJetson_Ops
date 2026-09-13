@@ -17,6 +17,7 @@
 // 等分配并持有显存地址；immutable GPU 权重容器
 struct TransformerModel {
     ModelConfig config{};
+    WeightDtype weight_dtype = WEIGHT_DTYPE_F32;
     RopeCosSinCache *rope_cache = nullptr;
     TransformerLayerWeights *layers = nullptr;
     float *d_embed = nullptr;
@@ -51,17 +52,16 @@ static int model_config_matches(const ModelConfig *a, const ModelConfig *b) {
     return 1;
 }
 
-static int copy_host_tensor_to_device(float *d_dst, size_t dst_bytes, const HostTensor *host_tensor,
-                                      const char *name_for_error) {
+static int copy_host_tensor_to_device(void *d_dst, size_t dst_bytes, const HostTensor *host_tensor,
+                                      WeightDtype expected_dtype, const char *name_for_error) {
     if (d_dst == nullptr || host_tensor == nullptr) {
         return -1;
     }
-    // Phase A 本步：Model 仍只吃 F32。F16 HostTensor 留给下一步 GPU 权重路径。
-    if (host_tensor->dtype != WEIGHT_DTYPE_F32) {
+    if (host_tensor->dtype != expected_dtype) {
         std::fprintf(stderr,
-                     "transformer_model_load_weights: %s is not F32; Model FP16 path is not "
-                     "implemented yet\n",
-                     name_for_error != nullptr ? name_for_error : "tensor");
+                     "transformer_model_load_weights: %s dtype mismatch (host=%d model=%d)\n",
+                     name_for_error != nullptr ? name_for_error : "tensor",
+                     static_cast<int>(host_tensor->dtype), static_cast<int>(expected_dtype));
         return -1;
     }
     const size_t src_bytes = host_tensor_nbytes(host_tensor);
@@ -74,20 +74,22 @@ static int copy_host_tensor_to_device(float *d_dst, size_t dst_bytes, const Host
     return 0;
 }
 
-static int compute_layer_weight_bytes(const ModelConfig *cfg, size_t *out_layer_bytes) {
-    if (cfg == nullptr || out_layer_bytes == nullptr) {
+// 按 weight 元素宽度算一层 9 块的字节数。
+// 例：hidden=4、q_dim=4、elem=2（F16）时 w_q = 4*4*2 = 32，不是 64。
+static int compute_layer_weight_bytes(const ModelConfig *cfg, int elem_bytes,
+                                      size_t *out_layer_bytes) {
+    if (cfg == nullptr || out_layer_bytes == nullptr || elem_bytes <= 0) {
         return -1;
     }
     const int q_dim = cfg->num_q_heads * cfg->head_dim;
     const int kv_dim = cfg->num_kv_heads * cfg->head_dim;
-    const size_t w_q = static_cast<size_t>(q_dim) * cfg->hidden_size * sizeof(float);
-    const size_t w_kv = static_cast<size_t>(kv_dim) * cfg->hidden_size * sizeof(float);
-    const size_t w_o = static_cast<size_t>(cfg->hidden_size) * q_dim * sizeof(float);
-    const size_t w_gu =
-        static_cast<size_t>(cfg->intermediate_size) * cfg->hidden_size * sizeof(float);
-    const size_t w_d =
-        static_cast<size_t>(cfg->hidden_size) * cfg->intermediate_size * sizeof(float);
-    const size_t w_norm = static_cast<size_t>(cfg->hidden_size) * sizeof(float);
+    const size_t e = static_cast<size_t>(elem_bytes);
+    const size_t w_q = static_cast<size_t>(q_dim) * cfg->hidden_size * e;
+    const size_t w_kv = static_cast<size_t>(kv_dim) * cfg->hidden_size * e;
+    const size_t w_o = static_cast<size_t>(cfg->hidden_size) * q_dim * e;
+    const size_t w_gu = static_cast<size_t>(cfg->intermediate_size) * cfg->hidden_size * e;
+    const size_t w_d = static_cast<size_t>(cfg->hidden_size) * cfg->intermediate_size * e;
+    const size_t w_norm = static_cast<size_t>(cfg->hidden_size) * e;
     out_layer_bytes[0] = w_q;
     out_layer_bytes[1] = w_kv;
     out_layer_bytes[2] = w_kv;
@@ -101,7 +103,8 @@ static int compute_layer_weight_bytes(const ModelConfig *cfg, size_t *out_layer_
 }
 
 static int load_layer_weight_from_result(const WeightLoadResult *loaded, int layer_idx,
-                                         const char *suffix, float *d_dst, size_t dst_bytes) {
+                                         const char *suffix, float *d_dst, size_t dst_bytes,
+                                         WeightDtype expected_dtype) {
     char name[128];
     std::snprintf(name, sizeof(name), "layer%d.%s", layer_idx, suffix);
     const HostTensor *tensor = weight_load_result_find(loaded, name);
@@ -109,13 +112,14 @@ static int load_layer_weight_from_result(const WeightLoadResult *loaded, int lay
         std::fprintf(stderr, "transformer_model_load_weights: missing tensor %s\n", name);
         return -1;
     }
-    return copy_host_tensor_to_device(d_dst, dst_bytes, tensor, name);
+    return copy_host_tensor_to_device(d_dst, dst_bytes, tensor, expected_dtype, name);
 }
 
 static int load_one_layer_from_result(TransformerModel *model, const WeightLoadResult *loaded,
                                       int layer_idx) {
+    const int elem = weight_dtype_elem_bytes(model->weight_dtype);
     size_t bytes[9]{};
-    if (compute_layer_weight_bytes(&model->config, bytes) != 0) {
+    if (compute_layer_weight_bytes(&model->config, elem, bytes) != 0) {
         return -1;
     }
     TransformerLayerWeights *layer = &model->layers[layer_idx];
@@ -138,8 +142,8 @@ static int load_one_layer_from_result(TransformerModel *model, const WeightLoadR
                         layer->d_w_input_layernorm,
                         layer->d_w_post_attention_layernorm};
     for (int i = 0; i < 9; ++i) {
-        if (load_layer_weight_from_result(loaded, layer_idx, k_suffixes[i], d_ptrs[i], bytes[i]) !=
-            0) {
+        if (load_layer_weight_from_result(loaded, layer_idx, k_suffixes[i], d_ptrs[i], bytes[i],
+                                          model->weight_dtype) != 0) {
             return -1;
         }
     }
@@ -162,9 +166,10 @@ static void free_layer_weights(TransformerLayerWeights *layer) {
     std::memset(layer, 0, sizeof(*layer));
 }
 
-static int allocate_layer_weights(const ModelConfig *cfg, TransformerLayerWeights *layer) {
+static int allocate_layer_weights(const ModelConfig *cfg, int elem_bytes,
+                                  TransformerLayerWeights *layer) {
     size_t bytes[9]{};
-    if (compute_layer_weight_bytes(cfg, bytes) != 0) {
+    if (compute_layer_weight_bytes(cfg, elem_bytes, bytes) != 0) {
         return -1;
     }
 
@@ -180,16 +185,31 @@ static int allocate_layer_weights(const ModelConfig *cfg, TransformerLayerWeight
     return 0;
 }
 
+// 测试：固定 F32，转调下面的产品入口。
 TransformerModel *transformer_model_create(const ModelConfig *cfg) {
+    return transformer_model_create_with_weight_dtype(cfg, WEIGHT_DTYPE_F32);
+}
+
+// 产品：weight_dtype 决定 GPU 槽位宽度。测试 create() 也落到这里，只是写死 F32。
+TransformerModel *transformer_model_create_with_weight_dtype(const ModelConfig *cfg,
+                                                             WeightDtype weight_dtype) {
     if (cfg == nullptr || model_config_validate(cfg) != 0) {
         std::fprintf(stderr, "transformer_model_create: invalid ModelConfig\n");
         return nullptr;
     }
+    const int elem = weight_dtype_elem_bytes(weight_dtype);
+    if (elem <= 0) {
+        std::fprintf(stderr, "transformer_model_create: unsupported weight dtype %d\n",
+                     static_cast<int>(weight_dtype));
+        return nullptr;
+    }
     // 最外层组件：Model 壳 + 权重槽 + RoPE cache。不拆 rope / 各层 malloc。
+    // 例：F16 时 embed [vocab, hidden] 只占 F32 一半的字节。
     name_engine_thread();
     NVTX_RANGE("create_model");
     auto *model = new TransformerModel{};
     model->config = *cfg;
+    model->weight_dtype = weight_dtype;
     model->lm_head_tied = (cfg->tie_word_embeddings != 0);
 
     model->rope_cache = rope_cossin_cache_create(cfg->max_seq_len, cfg->head_dim, cfg->freq_base);
@@ -206,15 +226,17 @@ TransformerModel *transformer_model_create(const ModelConfig *cfg) {
     }
 
     for (int i = 0; i < cfg->num_layers; ++i) {
-        if (allocate_layer_weights(cfg, &model->layers[i]) != 0) {
+        // 只要有一层的 allc 不成功，就是失败
+        if (allocate_layer_weights(cfg, elem, &model->layers[i]) != 0) {
             transformer_model_destroy(model);
             return nullptr;
         }
     }
 
     const size_t embed_bytes =
-        static_cast<size_t>(cfg->vocab_size) * cfg->hidden_size * sizeof(float);
-    const size_t final_norm_bytes = static_cast<size_t>(cfg->hidden_size) * sizeof(float);
+        static_cast<size_t>(cfg->vocab_size) * cfg->hidden_size * static_cast<size_t>(elem);
+    const size_t final_norm_bytes =
+        static_cast<size_t>(cfg->hidden_size) * static_cast<size_t>(elem);
 
     CUDA_CHECK(cudaMalloc(&model->d_embed, embed_bytes));
     CUDA_CHECK(cudaMalloc(&model->d_w_final_norm, final_norm_bytes));
@@ -325,6 +347,13 @@ int transformer_model_is_weights_loaded(const TransformerModel *model) {
     return model->weights_loaded ? 1 : 0;
 }
 
+WeightDtype transformer_model_get_weight_dtype(const TransformerModel *model) {
+    if (model == nullptr) {
+        return WEIGHT_DTYPE_F32;
+    }
+    return model->weight_dtype;
+}
+
 int transformer_model_load_weights(TransformerModel *model, const WeightLoadResult *loaded) {
     if (model == nullptr || loaded == nullptr) {
         return -1;
@@ -339,6 +368,11 @@ int transformer_model_load_weights(TransformerModel *model, const WeightLoadResu
         return -1;
     }
 
+    const int elem = weight_dtype_elem_bytes(model->weight_dtype);
+    if (elem <= 0) {
+        return -1;
+    }
+
     // 最外层步骤：整份权重 H2D。不拆单层 / 单 tensor。
     NVTX_RANGE("load_weights");
     for (int layer = 0; layer < model->config.num_layers; ++layer) {
@@ -347,26 +381,28 @@ int transformer_model_load_weights(TransformerModel *model, const WeightLoadResu
         }
     }
 
-    const size_t embed_bytes =
-        static_cast<size_t>(model->config.vocab_size) * model->config.hidden_size * sizeof(float);
-    const size_t final_norm_bytes = static_cast<size_t>(model->config.hidden_size) * sizeof(float);
+    const size_t embed_bytes = static_cast<size_t>(model->config.vocab_size) *
+                               model->config.hidden_size * static_cast<size_t>(elem);
+    const size_t final_norm_bytes =
+        static_cast<size_t>(model->config.hidden_size) * static_cast<size_t>(elem);
 
     const HostTensor *embed = weight_load_result_find(loaded, "embed");
-    if (embed == nullptr ||
-        copy_host_tensor_to_device(model->d_embed, embed_bytes, embed, "embed") != 0) {
+    if (embed == nullptr || copy_host_tensor_to_device(model->d_embed, embed_bytes, embed,
+                                                       model->weight_dtype, "embed") != 0) {
         return -1;
     }
 
     const HostTensor *final_norm = weight_load_result_find(loaded, "final_norm");
-    if (final_norm == nullptr || copy_host_tensor_to_device(model->d_w_final_norm, final_norm_bytes,
-                                                            final_norm, "final_norm") != 0) {
+    if (final_norm == nullptr ||
+        copy_host_tensor_to_device(model->d_w_final_norm, final_norm_bytes, final_norm,
+                                   model->weight_dtype, "final_norm") != 0) {
         return -1;
     }
 
     if (!model->lm_head_tied) {
         const HostTensor *lm_head = weight_load_result_find(loaded, "lm_head");
-        if (lm_head == nullptr ||
-            copy_host_tensor_to_device(model->d_lm_head, embed_bytes, lm_head, "lm_head") != 0) {
+        if (lm_head == nullptr || copy_host_tensor_to_device(model->d_lm_head, embed_bytes, lm_head,
+                                                             model->weight_dtype, "lm_head") != 0) {
             return -1;
         }
     }
@@ -381,6 +417,12 @@ static int check_weights_loaded_for_forward(const TransformerModel *model, const
     }
     if (!model->weights_loaded) {
         std::fprintf(stderr, "%s: weights not loaded\n", op != nullptr ? op : "transformer_model");
+        return -1;
+    }
+    // F16 权重还不能喂现有 F32 Linear / embed / RMSNorm。下一步再开生产路径。
+    if (model->weight_dtype != WEIGHT_DTYPE_F32) {
+        std::fprintf(stderr, "%s: FP16 weights need Linear FP16 path (not implemented)\n",
+                     op != nullptr ? op : "transformer_model");
         return -1;
     }
     return 0;

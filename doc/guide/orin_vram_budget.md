@@ -107,7 +107,7 @@ FP16 整模 **不会** 与 F32 ref 逐点对齐；验收先是 **不 OOM + 短 g
 
 1. 写本账 + roadmap 步骤（本文）
 2. 落地 `print_cuda_mem` / 静态估算，先在 **现有 2 层 F32** 上把探针跑通
-3. Loader 已能读 F16 / BF16->F16（fixture 与 2 层切片仍 F32）。下一步：Model/Linear 吃 FP16 权重（激活/KV 仍 F32）
+3. Loader 已能读 F16 / BF16->F16；Model 已能按 用户给的`weight_dtype` 在 GPU 存 F16（create 半宽分配）。下一步：Linear / embed / lm_head 吃 FP16 权重（激活/KV 仍 F32）
 4. 加载 **22 层 FP16**（可由 HF BF16 转），打印显存，短 generate
 5. 若仍放不下 -> INT8/INT4，再测
 
