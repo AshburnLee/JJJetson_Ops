@@ -60,5 +60,28 @@ def test_linear():
     print("Passed test_linear")
 
 
+def test_linear_f16w():
+    # 激活 F32，权重先量化成 half 再当 F32 算 ref
+    np.random.seed(SEED)
+    hidden_np = np.asfortranarray(
+        np.random.randn(HIDDEN_SIZE, NUM_TOKENS, 1, BATCH).astype(np.float32)
+    )
+    in_features = HIDDEN_SIZE
+    out_features = NUM_Q_HEADS * HEAD_DIM
+    weight_f32 = np.random.randn(out_features, in_features).astype(np.float32)
+    weight_f16 = weight_f32.astype(np.float16)
+    output_np = np.zeros((out_features, NUM_TOKENS, 1, BATCH), dtype=np.float32, order="F")
+    num_tokens = NUM_TOKENS * 1 * BATCH
+
+    linear_me.forward_host_f16w(
+        hidden_np, weight_f16, output_np, in_features, num_tokens, out_features
+    )
+    torch_np = torch_linear_ref(hidden_np, weight_f16.astype(np.float32))
+    ok = utils.compare_np_torch(output_np, torch.from_numpy(torch_np), atol=1e-3, rtol=1e-3)
+    assert ok, "linear_f16w output differs from half-dequant reference"
+    print("Passed test_linear_f16w")
+
+
 if __name__ == "__main__":
     test_linear()
+    test_linear_f16w()

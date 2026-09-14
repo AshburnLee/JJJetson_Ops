@@ -199,8 +199,8 @@ def test_load_weights_rejects_dtype_mismatch():
         os.rmdir(tmp_dir)
 
 
-def test_load_weights_f16_immutable_and_no_forward():
-    """F16 仍只能 load 一次；现有 F32 embed 路径必须失败。"""
+def test_load_weights_f16_immutable():
+    """F16 仍只能 load 一次；load 之后 embed 可以跑。"""
     tensors = _fixture_tensors()
     cfg = _tiny_config()
     tmp_dir = tempfile.mkdtemp(prefix="jj_model_f16_immut_")
@@ -217,12 +217,12 @@ def test_load_weights_f16_immutable_and_no_forward():
         else:
             raise AssertionError("expected RuntimeError on second F16 load")
 
-        try:
-            transformer_model_me.embed_forward_host(handle, np.array([1, 2], dtype=np.int32), 2)
-        except RuntimeError:
-            print("Passed test_load_weights_f16_immutable_and_no_forward")
-            return
-        raise AssertionError("expected F16 embed_forward to fail until Linear FP16 lands")
+        hidden = transformer_model_me.embed_forward_host(
+            handle, np.array([1, 2], dtype=np.int32), 2
+        )
+        if hidden.shape != (HIDDEN_SIZE, 2):
+            raise AssertionError(f"unexpected F16 embed shape {hidden.shape}")
+        print("Passed test_load_weights_f16_immutable")
     finally:
         transformer_model_me.destroy_model(handle)
         for fname in os.listdir(tmp_dir):
@@ -236,4 +236,4 @@ if __name__ == "__main__":
     test_load_weights_from_safetensors_hf_llama()
     test_load_weights_f16_h2d()
     test_load_weights_rejects_dtype_mismatch()
-    test_load_weights_f16_immutable_and_no_forward()
+    test_load_weights_f16_immutable()

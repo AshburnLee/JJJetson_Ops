@@ -149,8 +149,44 @@ def test_engine_forward_token_hf_llama_safetensors() -> None:
         os.rmdir(tmp_dir)
 
 
+def test_engine_forward_token_f16w() -> None:
+    # 1 层 F16 权重 + F32 激活；ref 用同一张表 half 再升 F32。
+    np.random.seed(SEED + 4)
+    cfg = tief._config(1)
+    tensors = tief._fixture_tensors(1)
+    tensors_f16 = {k: v.astype(np.float16).astype(np.float32) for k, v in tensors.items()}
+    tmp_dir = tempfile.mkdtemp(prefix="jj_engine_f16w_")
+    st_path = os.path.join(tmp_dir, "model.safetensors")
+    model = transformer_model_me.create_model(**cfg, weight_dtype="f16")
+    engine = None
+    try:
+        write_safetensors_file(st_path, internal_tensors_to_hf_llama_layout(tensors), dtype="F16")
+        write_hf_llama_config_json(os.path.join(tmp_dir, "config.json"), cfg)
+        transformer_model_me.load_weights_from_safetensors_hf_llama(model, st_path)
+        engine = inference_engine_me.create_engine(model)
+
+        token_ids = np.random.randint(0, VOCAB_SIZE, size=NUM_PREFILL, dtype=np.int32)
+        logits_out = np.zeros((VOCAB_SIZE, NUM_PREFILL), dtype=np.float32, order="F")
+        inference_engine_me.forward_token_host(engine, NUM_PREFILL, 0, token_ids, logits_out)
+        assert inference_engine_me.kv_cache_len(engine) == NUM_PREFILL
+
+        kv = [tr.KvCacheRef(HEAD_DIM, MAX_SEQ_LEN, NUM_KV_HEADS)]
+        ref = _logits_ref(token_ids, tensors_f16, 1, 0, kv)
+        max_abs = np.max(np.abs(logits_out - ref))
+        assert np.allclose(logits_out, ref, atol=2e-2, rtol=2e-2), f"max_abs_diff={max_abs:e}"
+        print("Passed test_engine_forward_token_f16w")
+    finally:
+        if engine is not None:
+            inference_engine_me.destroy_engine(engine)
+        transformer_model_me.destroy_model(model)
+        for fname in os.listdir(tmp_dir):
+            os.remove(os.path.join(tmp_dir, fname))
+        os.rmdir(tmp_dir)
+
+
 if __name__ == "__main__":
     test_engine_forward_token_one_layer_prefill()
     test_engine_forward_token_two_layer_prefill()
     test_engine_forward_token_prefill_decode_and_reset()
     test_engine_forward_token_hf_llama_safetensors()
+    test_engine_forward_token_f16w()

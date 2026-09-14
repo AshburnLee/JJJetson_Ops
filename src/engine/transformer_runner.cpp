@@ -16,6 +16,43 @@
 #include "rms_norm.h"
 #include "rope.h"
 #include "swiglu.h"
+#include "weight_loader.h"
+
+// 一层里 Q/K/V/O 和 gate/up/down 共 7 次 Linear，都在这里分流，免得写 7 遍 if/else。
+// 权重 F16 → 走 f16w kernel；权重 F32 → 走原来的 cuBLAS。hidden 进出都是 F32。
+static void layer_linear_dispatch(void *stream, void *cublas_handle, const float *input,
+                                  const float *weight, float *output, int in_features,
+                                  int out_features, int num_tokens, WeightDtype weight_dtype) {
+    if (weight_dtype == WEIGHT_DTYPE_F16) {
+        linear_forward_device_f16w(stream, cublas_handle, input, weight, output, in_features,
+                                   out_features, num_tokens);
+        return;
+    }
+    if (weight_dtype != WEIGHT_DTYPE_F32) {
+        std::fprintf(stderr, "transformer_layer: unsupported weight_dtype=%d\n",
+                     static_cast<int>(weight_dtype));
+        return;
+    }
+    linear_forward_device(stream, cublas_handle, input, weight, output, in_features, out_features,
+                          num_tokens);
+}
+
+// Attn 前、FFN 前各有一次 fused RMSNorm，也在这里分流（F16 权重的 scale 要走 f16w）。
+static int layer_rms_fused_dispatch(void *stream, float *d_input, float *d_residual,
+                                    const float *d_weight, int hidden_size, int num_tokens,
+                                    float epsilon, WeightDtype weight_dtype) {
+    if (weight_dtype == WEIGHT_DTYPE_F16) {
+        return rms_norm_fused_add_forward_device_f16w(stream, d_input, d_residual, d_weight,
+                                                      hidden_size, num_tokens, epsilon);
+    }
+    if (weight_dtype != WEIGHT_DTYPE_F32) {
+        std::fprintf(stderr, "transformer_layer: unsupported weight_dtype=%d\n",
+                     static_cast<int>(weight_dtype));
+        return -1;
+    }
+    return rms_norm_fused_add_forward_device(stream, d_input, d_residual, d_weight, hidden_size,
+                                             num_tokens, epsilon);
+}
 
 static constexpr float kTransformerRmsNormEps = 1e-6f;
 
@@ -182,7 +219,8 @@ extern "C" void transformer_layer_linears_forward_device(
     const float *d_w_k, const float *d_w_v, const float *d_w_o, const float *d_w_gate,
     const float *d_w_up, const float *d_w_down, const RopeCosSinCache *rope_cache, const int *d_pos,
     KVCache *kv_cache, int layer_idx, uint16_t *d_k_fa_fp16, uint16_t *d_v_fa_fp16, int max_seq_len,
-    int head_dim, int num_q_heads, int num_kv_heads, float rms_norm_epsilon) {
+    int head_dim, int num_q_heads, int num_kv_heads, float rms_norm_epsilon,
+    WeightDtype weight_dtype) {
     const int H = buffers->hidden_size;
     const int T = buffers->num_tokens;
     const int Q = buffers->q_dim;
@@ -207,15 +245,18 @@ extern "C" void transformer_layer_linears_forward_device(
     */
     // attn：Pre-Attn RMS -> O Linear
     CUDA_CHECK(cudaMemsetAsync(buffers->d_residual, 0, hidden_bytes, s));
-    if (rms_norm_fused_add_forward_device(stream, buffers->d_hidden, buffers->d_residual,
-                                          d_w_input_layernorm, H, T, rms_norm_epsilon) != 0) {
+    if (layer_rms_fused_dispatch(stream, buffers->d_hidden, buffers->d_residual,
+                                 d_w_input_layernorm, H, T, rms_norm_epsilon, weight_dtype) != 0) {
         std::fprintf(stderr, "transformer_layer: pre-attn rms_norm_fused_add failed\n");
         return;
     }
     // step 2：Q/K/V Linear + RoPE
-    linear_forward_device(stream, cublas_handle, buffers->d_hidden, d_w_q, buffers->d_q, H, Q, T);
-    linear_forward_device(stream, cublas_handle, buffers->d_hidden, d_w_k, buffers->d_k, H, KV, T);
-    linear_forward_device(stream, cublas_handle, buffers->d_hidden, d_w_v, buffers->d_v, H, KV, T);
+    layer_linear_dispatch(stream, cublas_handle, buffers->d_hidden, d_w_q, buffers->d_q, H, Q, T,
+                          weight_dtype);
+    layer_linear_dispatch(stream, cublas_handle, buffers->d_hidden, d_w_k, buffers->d_k, H, KV, T,
+                          weight_dtype);
+    layer_linear_dispatch(stream, cublas_handle, buffers->d_hidden, d_w_v, buffers->d_v, H, KV, T,
+                          weight_dtype);
     // RoPE
     if (rope_cache != nullptr && d_pos != nullptr) {
         // RoPE 仅作用于 Q/K；V 不旋转。layout 与 d_q/d_k 的 [q_dim/kv_dim, T] col-major 兼容
@@ -303,8 +344,8 @@ extern "C" void transformer_layer_linears_forward_device(
     }
 
     // step 4：O Linear
-    linear_forward_device(stream, cublas_handle, buffers->d_q, d_w_o, buffers->d_hidden_mid, Q, H,
-                          T);
+    layer_linear_dispatch(stream, cublas_handle, buffers->d_q, d_w_o, buffers->d_hidden_mid, Q, H,
+                          T, weight_dtype);
 
     // step 5：Pre-FFN RMSNorm + SwiGLU FFN
     // Pre-FFN:
@@ -321,24 +362,24 @@ extern "C" void transformer_layer_linears_forward_device(
     d_hidden_mid = RMSNorm(z) * w_post  ← 供 gate/up Linear
     */
     // ffn：Pre-FFN RMS -> residual add
-    if (rms_norm_fused_add_forward_device(stream, buffers->d_hidden_mid, buffers->d_residual,
-                                          d_w_post_attention_layernorm, H, T,
-                                          rms_norm_epsilon) != 0) {
+    if (layer_rms_fused_dispatch(stream, buffers->d_hidden_mid, buffers->d_residual,
+                                 d_w_post_attention_layernorm, H, T, rms_norm_epsilon,
+                                 weight_dtype) != 0) {
         std::fprintf(stderr, "transformer_layer: pre-ffn rms_norm_fused_add failed\n");
         return;
     }
 
     // FFN
-    linear_forward_device(stream, cublas_handle, buffers->d_hidden_mid, d_w_gate, buffers->d_gate,
-                          H, I, T);
-    linear_forward_device(stream, cublas_handle, buffers->d_hidden_mid, d_w_up, buffers->d_up, H, I,
-                          T);
+    layer_linear_dispatch(stream, cublas_handle, buffers->d_hidden_mid, d_w_gate, buffers->d_gate,
+                          H, I, T, weight_dtype);
+    layer_linear_dispatch(stream, cublas_handle, buffers->d_hidden_mid, d_w_up, buffers->d_up, H, I,
+                          T, weight_dtype);
 
     swiglu_silu_mul_launch_device(stream, buffers->d_gate, buffers->d_up, buffers->d_ffn_mid,
                                   I * T);
 
-    linear_forward_device(stream, cublas_handle, buffers->d_ffn_mid, d_w_down,
-                          buffers->d_hidden_out, I, H, T);
+    layer_linear_dispatch(stream, cublas_handle, buffers->d_ffn_mid, d_w_down,
+                          buffers->d_hidden_out, I, H, T, weight_dtype);
 
     // step 6：Post-FFN residual add -> d_hidden_out
     // Post-FFN residual add：层输出 = d_residual + ffn_out
@@ -562,7 +603,7 @@ extern "C" int transformer_runner_forward_device(TransformerRunner *runner,
         runner->d_w_o, runner->d_w_gate, runner->d_w_up, runner->d_w_down, runner->rope_cache,
         ctx->d_pos, runner->kv_cache, 0, runner->d_k_fa_fp16, runner->d_v_fa_fp16,
         runner->max_seq_len, runner->head_dim, runner->num_q_heads, runner->num_kv_heads,
-        kTransformerRmsNormEps);
+        kTransformerRmsNormEps, WEIGHT_DTYPE_F32);
     if (runner->kv_cache != nullptr &&
         kv_cache_advance_len(runner->kv_cache, ctx->num_tokens) != 0) {
         std::fprintf(stderr, "transformer_runner_forward_device: kv_cache_advance_len failed\n");
@@ -597,7 +638,8 @@ extern "C" int transformer_runner_test(TransformerRunner *runner, const float *h
         runner->d_w_post_attention_layernorm, runner->d_w_q, runner->d_w_k, runner->d_w_v,
         runner->d_w_o, runner->d_w_gate, runner->d_w_up, runner->d_w_down, runner->rope_cache,
         d_pos, runner->kv_cache, 0, runner->d_k_fa_fp16, runner->d_v_fa_fp16, runner->max_seq_len,
-        runner->head_dim, runner->num_q_heads, runner->num_kv_heads, kTransformerRmsNormEps);
+        runner->head_dim, runner->num_q_heads, runner->num_kv_heads, kTransformerRmsNormEps,
+        WEIGHT_DTYPE_F32);
     if (runner->kv_cache != nullptr && kv_cache_advance_len(runner->kv_cache, num_tokens) != 0) {
         std::fprintf(stderr, "transformer_runner_test: kv_cache_advance_len failed\n");
         return -1;

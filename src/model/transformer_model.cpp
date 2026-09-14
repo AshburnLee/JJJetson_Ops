@@ -166,6 +166,7 @@ static void free_layer_weights(TransformerLayerWeights *layer) {
     std::memset(layer, 0, sizeof(*layer));
 }
 
+// 每层 9 张 weight
 static int allocate_layer_weights(const ModelConfig *cfg, int elem_bytes,
                                   TransformerLayerWeights *layer) {
     size_t bytes[9]{};
@@ -190,7 +191,9 @@ TransformerModel *transformer_model_create(const ModelConfig *cfg) {
     return transformer_model_create_with_weight_dtype(cfg, WEIGHT_DTYPE_F32);
 }
 
-// 产品：weight_dtype 决定 GPU 槽位宽度。测试 create() 也落到这里，只是写死 F32。
+// 真正 create Model 的入口：weight_dtype 选 F32 还是 F16，GPU 权重就按 4 字节/2 字节分配。
+// 上面的 transformer_model_create() 是测试用，其内部调本函数并固定传 F32。
+// 给所有权值算了每元素字节数：每层 9 个 weight + d_embed + d_w_final_norm + d_lm_head，
 TransformerModel *transformer_model_create_with_weight_dtype(const ModelConfig *cfg,
                                                              WeightDtype weight_dtype) {
     if (cfg == nullptr || model_config_validate(cfg) != 0) {
@@ -233,6 +236,9 @@ TransformerModel *transformer_model_create_with_weight_dtype(const ModelConfig *
         }
     }
 
+    // elem：F32 每元素 4 字节，F16 每元素 2 字节；按字节数 cudaMalloc。
+    // d_embed 字段类型是 float*，只是 device 地址标签；F16 时 GPU 上存的是 half 数组。
+    // 然后通过 字节数malloc 空间
     const size_t embed_bytes =
         static_cast<size_t>(cfg->vocab_size) * cfg->hidden_size * static_cast<size_t>(elem);
     const size_t final_norm_bytes =
@@ -419,12 +425,6 @@ static int check_weights_loaded_for_forward(const TransformerModel *model, const
         std::fprintf(stderr, "%s: weights not loaded\n", op != nullptr ? op : "transformer_model");
         return -1;
     }
-    // F16 权重还不能喂现有 F32 Linear / embed / RMSNorm。下一步再开生产路径。
-    if (model->weight_dtype != WEIGHT_DTYPE_F32) {
-        std::fprintf(stderr, "%s: FP16 weights need Linear FP16 path (not implemented)\n",
-                     op != nullptr ? op : "transformer_model");
-        return -1;
-    }
     return 0;
 }
 
@@ -433,6 +433,10 @@ int transformer_model_embed_forward_device(void *stream, const TransformerModel 
                                            int num_tokens) {
     if (check_weights_loaded_for_forward(model, "transformer_model_embed_forward_device") != 0) {
         return -1;
+    }
+    if (model->weight_dtype == WEIGHT_DTYPE_F16) {
+        return embed_forward_device_f16w(stream, model->d_embed, d_token_ids, d_hidden,
+                                         model->config.hidden_size, num_tokens);
     }
     return embed_forward_device(stream, model->d_embed, d_token_ids, d_hidden,
                                 model->config.hidden_size, num_tokens);
@@ -446,13 +450,24 @@ int transformer_model_lm_head_forward_device(void *stream, void *cublas_handle,
     }
     const int hidden_size = model->config.hidden_size;
     const int vocab_size = model->config.vocab_size;
+    const bool f16w = model->weight_dtype == WEIGHT_DTYPE_F16;
     if (model->lm_head_tied) {
-        tied_lm_head_forward_device(stream, cublas_handle, model->d_embed, d_hidden, d_logits,
-                                    hidden_size, vocab_size, num_tokens);
+        if (f16w) {
+            tied_lm_head_forward_device_f16w(stream, cublas_handle, model->d_embed, d_hidden,
+                                             d_logits, hidden_size, vocab_size, num_tokens);
+        } else {
+            tied_lm_head_forward_device(stream, cublas_handle, model->d_embed, d_hidden, d_logits,
+                                        hidden_size, vocab_size, num_tokens);
+        }
         return 0;
     }
-    untied_lm_head_forward_device(stream, cublas_handle, model->d_lm_head, d_hidden, d_logits,
-                                  hidden_size, vocab_size, num_tokens);
+    if (f16w) {
+        untied_lm_head_forward_device_f16w(stream, cublas_handle, model->d_lm_head, d_hidden,
+                                           d_logits, hidden_size, vocab_size, num_tokens);
+    } else {
+        untied_lm_head_forward_device(stream, cublas_handle, model->d_lm_head, d_hidden, d_logits,
+                                      hidden_size, vocab_size, num_tokens);
+    }
     return 0;
 }
 
@@ -558,6 +573,11 @@ int transformer_model_final_norm_forward_device(void *stream, const TransformerM
     }
     if (d_hidden_in == nullptr || d_hidden_out == nullptr || num_tokens <= 0) {
         return -1;
+    }
+    if (model->weight_dtype == WEIGHT_DTYPE_F16) {
+        return rms_norm_forward_device_f16w(stream, d_hidden_in, model->d_w_final_norm,
+                                            d_hidden_out, model->config.hidden_size, num_tokens,
+                                            model->config.rms_norm_epsilon);
     }
     return rms_norm_forward_device(stream, d_hidden_in, model->d_w_final_norm, d_hidden_out,
                                    model->config.hidden_size, num_tokens,

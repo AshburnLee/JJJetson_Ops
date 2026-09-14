@@ -61,7 +61,8 @@ Orin 全局显存大约 4GB。TinyLlama-1.1B 若转成 F32 全量约 4GB+，**�
 
 Loader 可读 **F32 / F16 / BF16** safetensors（BF16 在 host 转成 F16；见 `phase2_lifecycle.md` §6.1）。
 2 层切片回归仍是 **F32** 文件（`models/tinyllama_2layer/`）；整模 Phase A 再走磁盘 BF16/FP16。
-Model：`create_model(..., weight_dtype="f16")` 后 GPU 按 half 存；host / Model dtype 必须一致（§6.2）。F32 `create_model` 默认不变。
+Model：`create_model(..., weight_dtype="f16")` 后 GPU 按 half 存；host / Model dtype 必须一致（§6.2）。
+算子吃 F16 权重、激活仍 F32（§6.3）。F32 `create_model` 默认不变。
 
 ### 目录（导出脚本写出）
 

@@ -1,5 +1,6 @@
 #include "lm_head.h"
 
+#include <cuda_fp16.h>
 #include <cuda_runtime.h>
 #include <cstdio>
 
@@ -68,6 +69,93 @@ extern "C" void tied_lm_head_forward_device(void *stream, void *cublas_handle, c
     CUBLAS_CHECK(cublasSgemm(handle, CUBLAS_OP_T, CUBLAS_OP_N, vocab_size, num_tokens, hidden_size,
                              &alpha, d_embed, hidden_size, d_hidden, hidden_size, &beta, d_logits,
                              vocab_size));
+}
+
+// logits[v, t] = sum_h lm_head[h, v] * hidden[h, t]；lm_head 即投影权重 W
+// W half + hidden F32：可用 cublasGemmEx 混合 dtype；Phase A 先用 kernel，F32 路径仍 cublasSgemm
+static __global__ void untied_lm_head_f16w_kernel(const __half *__restrict__ lm_head,
+                                                  const float *__restrict__ hidden,
+                                                  float *__restrict__ logits, int hidden_size,
+                                                  int vocab_size, int num_tokens) {
+    const int v = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
+    const int t = static_cast<int>(blockIdx.y);
+    if (v >= vocab_size || t >= num_tokens) {
+        return;
+    }
+
+    const float *h_col = hidden + static_cast<int64_t>(t) * hidden_size;
+    float acc = 0.f;
+    for (int h = 0; h < hidden_size; ++h) {
+        acc += __half2float(lm_head[static_cast<int64_t>(h) * vocab_size + v]) * h_col[h];
+    }
+    logits[static_cast<int64_t>(t) * vocab_size + v] = acc;
+}
+
+// logits[v, t] = sum_h embed[v, h] * hidden[h, t]
+// embed row-major [vocab, hidden]，存 half。与 Linear F16w 同一 layout。
+static __global__ void tied_lm_head_f16w_kernel(const __half *__restrict__ embed,
+                                                const float *__restrict__ hidden,
+                                                float *__restrict__ logits, int hidden_size,
+                                                int vocab_size, int num_tokens) {
+    const int v = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
+    const int t = static_cast<int>(blockIdx.y);
+    if (v >= vocab_size || t >= num_tokens) {
+        return;
+    }
+
+    const float *h_col = hidden + static_cast<int64_t>(t) * hidden_size;
+    const __half *e_row = embed + static_cast<int64_t>(v) * hidden_size;
+    float acc = 0.f;
+    for (int h = 0; h < hidden_size; ++h) {
+        acc += __half2float(e_row[h]) * h_col[h];
+    }
+    logits[static_cast<int64_t>(t) * vocab_size + v] = acc;
+}
+
+extern "C" void untied_lm_head_forward_device_f16w(void *stream, void *cublas_handle,
+                                                   const void *d_lm_head, const float *d_hidden,
+                                                   float *d_logits, int hidden_size, int vocab_size,
+                                                   int num_tokens) {
+    (void)cublas_handle;
+    if (hidden_size <= 0 || vocab_size <= 0 || num_tokens <= 0 || d_lm_head == nullptr ||
+        d_hidden == nullptr || d_logits == nullptr) {
+        std::fprintf(stderr,
+                     "untied_lm_head_forward_device_f16w: invalid args hidden=%d vocab=%d "
+                     "tokens=%d\n",
+                     hidden_size, vocab_size, num_tokens);
+        return;
+    }
+
+    const dim3 threads(256, 1, 1);
+    const dim3 blocks((static_cast<unsigned>(vocab_size) + 255u) / 256u,
+                      static_cast<unsigned>(num_tokens), 1);
+    untied_lm_head_f16w_kernel<<<blocks, threads, 0, static_cast<cudaStream_t>(stream)>>>(
+        static_cast<const __half *>(d_lm_head), d_hidden, d_logits, hidden_size, vocab_size,
+        num_tokens);
+    LAUNCH_CHECK();
+}
+
+extern "C" void tied_lm_head_forward_device_f16w(void *stream, void *cublas_handle,
+                                                 const void *d_embed, const float *d_hidden,
+                                                 float *d_logits, int hidden_size, int vocab_size,
+                                                 int num_tokens) {
+    (void)cublas_handle;
+    if (hidden_size <= 0 || vocab_size <= 0 || num_tokens <= 0 || d_embed == nullptr ||
+        d_hidden == nullptr || d_logits == nullptr) {
+        std::fprintf(stderr,
+                     "tied_lm_head_forward_device_f16w: invalid args hidden=%d vocab=%d "
+                     "tokens=%d\n",
+                     hidden_size, vocab_size, num_tokens);
+        return;
+    }
+
+    const dim3 threads(256, 1, 1);
+    const dim3 blocks((static_cast<unsigned>(vocab_size) + 255u) / 256u,
+                      static_cast<unsigned>(num_tokens), 1);
+    tied_lm_head_f16w_kernel<<<blocks, threads, 0, static_cast<cudaStream_t>(stream)>>>(
+        static_cast<const __half *>(d_embed), d_hidden, d_logits, hidden_size, vocab_size,
+        num_tokens);
+    LAUNCH_CHECK();
 }
 
 extern "C" void tied_lm_head_forward_host(const float *embed_host, const float *hidden_host,

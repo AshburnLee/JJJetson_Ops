@@ -14,6 +14,10 @@ extern "C" {
 int embed_forward_device(void *stream, const float *d_embed, const int *d_token_ids,
                          float *d_hidden, int hidden_size, int num_tokens);
 
+// F16 词表：d_embed 是 IEEE half，写出的 hidden 仍 F32。
+int embed_forward_device_f16w(void *stream, const void *d_embed, const int *d_token_ids,
+                              float *d_hidden, int hidden_size, int num_tokens);
+
 // ======================== 仅供 Python 测试 ================================
 // 单测用：numpy 数组在 host 上，帮你 malloc、H2D、调上面的 device、再 D2H 回来。
 // 真跑推理别走这条，Engine 用 transformer_model_embed_forward_device。

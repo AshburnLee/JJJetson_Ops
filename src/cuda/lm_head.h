@@ -24,6 +24,15 @@ void tied_lm_head_forward_device(void *stream, void *cublas_handle, const float 
                                  const float *d_hidden, float *d_logits, int hidden_size,
                                  int vocab_size, int num_tokens);
 
+// F16 权重 + F32 hidden/logits。算术与 F32 入口相同，只是 W 从 half 读。
+void untied_lm_head_forward_device_f16w(void *stream, void *cublas_handle, const void *d_lm_head,
+                                        const float *d_hidden, float *d_logits, int hidden_size,
+                                        int vocab_size, int num_tokens);
+
+void tied_lm_head_forward_device_f16w(void *stream, void *cublas_handle, const void *d_embed,
+                                      const float *d_hidden, float *d_logits, int hidden_size,
+                                      int vocab_size, int num_tokens);
+
 // ======================== 仅供 Python 测试 ================================
 // 单测用：host 上的 embed/hidden 拷进 GPU，调 tied 路径算 logits 再拷回来。
 // 真跑推理走 transformer_model_lm_head_forward_device，它会帮你选 tied 还是 untied。

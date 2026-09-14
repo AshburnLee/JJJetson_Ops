@@ -54,5 +54,33 @@ def test_rms_norm_fused_add():
     print("Passed test_rms_norm_fused_add")
 
 
+def test_rms_norm_fused_add_f16w():
+    np.random.seed(SEED)
+    input_np = np.asfortranarray(
+        np.random.randn(HIDDEN_SIZE, NUM_TOKENS, 1, BATCH).astype(np.float32)
+    )
+    residual_np = np.asfortranarray(
+        np.random.randn(HIDDEN_SIZE, NUM_TOKENS, 1, BATCH).astype(np.float32)
+    )
+    weight_f16 = np.random.randn(HIDDEN_SIZE).astype(np.float32).astype(np.float16)
+    input_me = np.array(input_np, copy=True, order="F")
+    residual_me = np.array(residual_np, copy=True, order="F")
+
+    rms_norm_fused_add_me.forward_host_f16w(
+        input_me, residual_me, weight_f16, HIDDEN_SIZE, NUM_TOKENS, EPS
+    )
+
+    ref_input, ref_residual = torch_rms_norm_fused_add_ref(
+        input_np, residual_np, weight_f16.astype(np.float32), EPS
+    )
+    ok_input = utils.compare_np_torch(input_me, torch.from_numpy(ref_input), atol=1e-4, rtol=1e-4)
+    ok_res = utils.compare_np_torch(
+        residual_me, torch.from_numpy(ref_residual), atol=1e-5, rtol=1e-5
+    )
+    assert ok_input and ok_res, "rms_norm_fused_add_f16w output differs from reference"
+    print("Passed test_rms_norm_fused_add_f16w")
+
+
 if __name__ == "__main__":
     test_rms_norm_fused_add()
+    test_rms_norm_fused_add_f16w()

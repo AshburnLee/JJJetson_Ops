@@ -553,24 +553,47 @@ create 按 `numel * elem_bytes(weight_dtype)` 分配权重槽（embed / 各层 `
 例：`hidden=2048` 的 `final_norm`，F32 占 8 KiB，F16 占 4 KiB。RoPE cache 仍是算出来的 F32，不是 checkpoint 权重。
 
 load（仍只能成功一次，immutable 不变）cpu 和读到GPU的数据类型要一致：
-
+HostTensor.dtype 是 loader 读到CPU的数据类型，Model.weight_dtype 是我 create 时选定的类型
 ~~~
-HostTensor.dtype（loader 读到CPU）    Model.weight_dtype（我create 时选定的类型）    结果
+HostTensor.dtype    Model.weight_dtype    结果
 ----------------------------------------------------------
-F32                                     F32                        H2D，和以前一样
-F16                                     F16                        H2D，GPU 上就是 half
-F16                                     F32                        失败（不在 GPU 升成 F32）
-F32                                     F16                        失败（不在 H2D 降成 F16）
-混装 / 缺张                              *                         失败
+F32                  F32                   H2D，和以前一样
+F16                  F16                   H2D，GPU 上就是 half
+F16                  F32                   失败（不在 GPU 升成 F32）
+F32                  F16                   失败（不在 H2D 降成 F16）
+混装 / 缺张           *                     失败
 ~~~
 
 `d_w_*` / `d_embed` 指针类型先保持 `float *`：它表示 device 地址。F16 时地址上是 IEEE half，不是 `float`。
-Engine / layer 的 F32 ABI 不动。F16 模型 **禁止** 走现有 F32 Linear / embed / RMSNorm：
-Model 的 embed / lm_head / final_norm forward 直接失败；`ie_create` 也拒 F16。
-算子吃 FP16 权重是 Phase A 下一刀。
 
-由于create_model发生在 读文件之前，并不知道磁盘中权重类型，所以默认是f32. load 时检查loader 读到CPU 与我create 时选定的类型是否相同。
+由于 create_model 发生在读文件之前，并不知道磁盘中权重类型，所以默认是 F32。load 时检查 Loader 读到 CPU 与 create 选定的类型是否相同。
 Python：`create_model(..., weight_dtype="f32"|"f16")`，默认 `"f32"`。
+
+### 6.3 算子：F16 权重 + F32 激活（本步）
+
+范围锁：只量化权重。`hidden` / `logits` / QKV 中间 / KV 仍 F32。
+
+F32 入口签名不动（测试 + 2 层切片）。F16 权重另开 `*_f16w`。layer / Model 按 `weight_dtype` 分发。
+
+~~~
+算子            权重      写回/输出     做法
+----------------------------------------------------------------
+Linear          F16       F32 / F32     device kernel：W 读 half，乘加 用 F32
+                                        layout 与 F32 Sgemm 相同（不转激活、不开 W 的 F32 工作区）
+embed           F16       写出 F32      gather 一行 half，__half2float 写入 hidden
+lm_head tied    F16 embed F32 / F32     同 Linear（OP_T：embed 行 · hidden）
+lm_head untied  F16       F32 / F32     同算术，W 按 row-major [hidden, vocab] 取
+RMSNorm         F16 scale F32 / F32     y = x * inv_rms * float(w)
+fused add+RMS   F16 scale F32 / F32     同上；layer 生产路径用这条
+~~~
+
+例：Linear `in=2 out=2`，W_f16=[[1,2],[3,4]]，x_f32=[1,1] -> y_f32=[3,7]，和 F32 同一道算术，只是 W 从 half 读。
+
+RMSNorm 的 scale 也是 Model 权重，必须吃 F16，否则 F16 模型过不了 Pre-LN。
+
+F32 路径：`linear_forward_device` / `embed_forward_device` / 现有 lm_head / RMSNorm 一字不改。
+Phase 1 Runner 永远传 `WEIGHT_DTYPE_F32`。
+`ie_create` 和 Model forward 不再拒 F16。
 
 ---
 

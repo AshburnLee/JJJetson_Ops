@@ -6,7 +6,12 @@ import tempfile
 import numpy as np
 import transformer_model_me
 
-from fixture_utils import write_weight_fixture
+from fixture_utils import (
+    internal_tensors_to_hf_llama_layout,
+    write_hf_llama_config_json,
+    write_safetensors_file,
+    write_weight_fixture,
+)
 
 HIDDEN_SIZE = 128
 INTERMEDIATE_SIZE = 256
@@ -118,6 +123,56 @@ def test_embed_lm_head_tied():
     _run_embed_lm_head_test(tie_word_embeddings=1, test_name="test_embed_lm_head_tied")
 
 
+def _f16_dequant(arr: np.ndarray) -> np.ndarray:
+    return arr.astype(np.float16).astype(np.float32)
+
+
+def test_embed_lm_head_final_norm_f16w():
+    # F16 模型：权重 half，激活 F32。ref 用同一张表量化后再升回 F32。
+    cfg = _tiny_config(tie_word_embeddings=0)
+    tensors = _fixture_tensors(tie_word_embeddings=0)
+    token_ids = np.array([3, 17, 42, 99], dtype=np.int32)
+    num_tokens = int(token_ids.shape[0])
+    tmp_dir = tempfile.mkdtemp(prefix="jj_model_embed_f16_")
+    st_path = os.path.join(tmp_dir, "model.safetensors")
+    handle = transformer_model_me.create_model(**cfg, weight_dtype="f16")
+    try:
+        write_safetensors_file(st_path, internal_tensors_to_hf_llama_layout(tensors), dtype="F16")
+        write_hf_llama_config_json(os.path.join(tmp_dir, "config.json"), cfg)
+        transformer_model_me.load_weights_from_safetensors_hf_llama(handle, st_path)
+
+        embed_ref = _f16_dequant(tensors["embed"])
+        hidden = transformer_model_me.embed_forward_host(handle, token_ids, num_tokens)
+        ref_hidden = _embed_ref(embed_ref, token_ids, num_tokens)
+        if not np.allclose(hidden, ref_hidden, rtol=1e-5, atol=1e-5):
+            raise AssertionError("F16 embed_forward_host mismatch")
+
+        logits = transformer_model_me.lm_head_forward_host(handle, hidden, num_tokens)
+        ref_logits = _lm_head_ref(
+            hidden, _f16_dequant(tensors["lm_head"]), embed_ref, False, num_tokens
+        )
+        if not np.allclose(logits, ref_logits, rtol=1e-3, atol=1e-3):
+            raise AssertionError("F16 lm_head_forward_host mismatch")
+
+        hidden_in = np.asfortranarray(np.random.randn(HIDDEN_SIZE, num_tokens).astype(np.float32))
+        normed = transformer_model_me.final_norm_forward_host(handle, hidden_in, num_tokens)
+        w = _f16_dequant(tensors["final_norm"])
+        ref_norm = np.zeros_like(hidden_in, order="F")
+        for t in range(num_tokens):
+            x = hidden_in[:, t]
+            inv_rms = 1.0 / np.sqrt(np.mean(x * x) + cfg["rms_norm_epsilon"])
+            ref_norm[:, t] = x * inv_rms * w
+        if not np.allclose(normed, ref_norm, rtol=1e-4, atol=1e-4):
+            raise AssertionError("F16 final_norm_forward_host mismatch")
+        print("Passed test_embed_lm_head_final_norm_f16w")
+    finally:
+        transformer_model_me.destroy_model(handle)
+        for fname in os.listdir(tmp_dir):
+            os.remove(os.path.join(tmp_dir, fname))
+        os.rmdir(tmp_dir)
+
+
 if __name__ == "__main__":
     test_embed_lm_head_untied()
     test_embed_lm_head_tied()
+    test_embed_lm_head_final_norm_f16w()

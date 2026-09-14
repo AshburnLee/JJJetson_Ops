@@ -157,13 +157,8 @@ extern "C" InferenceEngine *ie_create(TransformerModel *model, void *stream_in) 
         std::fprintf(stderr, "ie_create: invalid model config\n");
         return nullptr;
     }
-    if (transformer_model_get_weight_dtype(model) != WEIGHT_DTYPE_F32) {
-        std::fprintf(stderr,
-                     "ie_create: FP16 model weights need Linear FP16 path (not implemented)\n");
-        return nullptr;
-    }
-
-    // 最外层组件：Engine session（stream / cublas / KV / FA staging）。不拆子分配。
+    // 从这里开始搭一次对话要用的 GPU 资源：cuda stream、cublas、多层 KV、FA 临时 buffer 等，
+    // 都在本函数里顺序分配，不另拆小的 create 函数。
     name_engine_thread();
     NVTX_RANGE("create_engine");
 
@@ -371,7 +366,7 @@ extern "C" int ie_forward_device(InferenceEngine *engine, const InferenceForward
             layer_weights->d_w_up, layer_weights->d_w_down, rope_cache, ctx->d_pos,
             engine->kv_cache, layer_idx, engine->pool.d_k_fa_fp16, engine->pool.d_v_fa_fp16,
             cfg->max_seq_len, cfg->head_dim, cfg->num_q_heads, cfg->num_kv_heads,
-            cfg->rms_norm_epsilon);
+            cfg->rms_norm_epsilon, transformer_model_get_weight_dtype(engine->model));
     }
 
     // step 4：全 layer KV append 完毕，推进 cache_len（例：L=0,T=3 -> L=3）

@@ -161,7 +161,7 @@ destroy_runner
 | `transformer_runner_kv_cache_len(runner)` | int | 当前 `cache_len`（advance 之后） |
 | `transformer_runner_kv_cache_reset(runner)` | void | `cache_len→0`，不 free buffer |
 | `transformer_runner_buffers_get(runner, num_tokens)` | buffers* | 按 T 懒分配 layer workspace（Graph 复用） |
-| `transformer_layer_linears_forward_device(...)` | void | 单层 Pre-LN + FA + FFN；**不** advance_len |
+| `transformer_layer_linears_forward_device(...)` | void | 单层 Pre-LN + FA + FFN；末参 `weight_dtype`（Runner 永远 F32；Engine 跟 Model）；**不** advance_len |
 
 ### `transformer_runner_create` 参数
 

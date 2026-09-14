@@ -4,6 +4,7 @@
 #include <stdint.h>
 
 #include "rope_cossin_cache.h"
+#include "weight_loader.h"
 
 struct KVCache;
 
@@ -84,7 +85,8 @@ void transformer_layer_linears_forward_device(
     const float *d_w_k, const float *d_w_v, const float *d_w_o, const float *d_w_gate,
     const float *d_w_up, const float *d_w_down, const RopeCosSinCache *rope_cache, const int *d_pos,
     KVCache *kv_cache, int layer_idx, uint16_t *d_k_fa_fp16, uint16_t *d_v_fa_fp16, int max_seq_len,
-    int head_dim, int num_q_heads, int num_kv_heads, float rms_norm_epsilon);
+    int head_dim, int num_q_heads, int num_kv_heads, float rms_norm_epsilon,
+    WeightDtype weight_dtype);
 
 // 生产入口：ctx 中 d_hidden_in/out 已在 GPU，内部 D2D 拷贝后执行 7 Linear 链
 int transformer_runner_forward_device(TransformerRunner *runner,

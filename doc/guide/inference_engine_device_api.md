@@ -300,8 +300,8 @@ Engine 文档以 session 为主；上游只需知道：
 把 checkpoint 读成 host 上的 name->tensor，**不参与 GPU session**。
 
 **Model**（`transformer_model_me`）
-`create_model` 分配 GPU 权重容器（默认 F32；用户给 `weight_dtype="f16"` 时按 half 宽度分配，见 `phase2_lifecycle.md` §6.2）。
-F16 模型还不能 `ie_create` / forward，要等 Linear 支持了 FP16。H2D 有两条入口：
+`create_model` 分配 GPU 权重容器（默认 F32；用户给 `weight_dtype="f16"` 时按 half 宽度分配，见 `phase2_lifecycle.md` §6.2 / §6.3）。
+F16 模型可以 `ie_create` / forward：算子吃 F16 权重，激活仍 F32。H2D 有两条入口：
 
 ~~~cpp
 load_weights_from_fixture(model, fixture_dir)
