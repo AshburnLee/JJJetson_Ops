@@ -350,6 +350,30 @@ static int require_json_int(const std::string &text, const char *key, int *out) 
 
 } // namespace
 
+extern "C" void hf_llama_host_tensor_free(HostTensor *tensor) {
+    host_tensor_free_fields(tensor);
+}
+
+extern "C" int hf_llama_map_single_host_tensor(const HostTensor *src, HostTensor *dst) {
+    if (src == nullptr || dst == nullptr || src->name == nullptr) {
+        return -1;
+    }
+
+    char internal_name[128];
+    bool need_transpose = false;
+    const int map_rc =
+        map_hf_llama_key(src->name, internal_name, sizeof(internal_name), &need_transpose);
+    if (map_rc != 0) {
+        std::fprintf(stderr, "hf_llama_map: skip unmapped tensor %s\n", src->name);
+        return 1;
+    }
+
+    if (need_transpose) {
+        return host_tensor_transpose_2d(src, dst, internal_name) == 0 ? 0 : -1;
+    }
+    return host_tensor_copy_as(src, dst, internal_name) == 0 ? 0 : -1;
+}
+
 extern "C" int hf_llama_map_weight_load_result(WeightLoadResult *result) {
     if (result == nullptr || result->tensors == nullptr || result->num_tensors <= 0) {
         return -1;

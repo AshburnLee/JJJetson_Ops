@@ -39,6 +39,11 @@ TransformerModel *transformer_model_create_with_weight_dtype(const ModelConfig *
 // model_destroy 须在引用该 Model 的全部 Engine destroy 之后（由调用方保证）。
 int transformer_model_load_weights(TransformerModel *model, const WeightLoadResult *loaded);
 
+// 从 HF Llama 的 safetensors 把权重流式拷进已经 create 好的 Model。
+// 同目录必须有 config.txt 或 config.json，并且要和 create 时的 ModelConfig 一致。
+// 这里只解决 load 峰值，不改 max_seq_len。
+int transformer_model_load_hf_llama_safetensors(TransformerModel *model, const char *path);
+
 // create 时定下的权重元素类型。空指针返回 F32，调用方须先判 model。
 WeightDtype transformer_model_get_weight_dtype(const TransformerModel *model);
 

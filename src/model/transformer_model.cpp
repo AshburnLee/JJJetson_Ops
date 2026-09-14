@@ -11,7 +11,14 @@
 #include "lm_head.h"
 #include "nvtx_range.h"
 #include "rms_norm.h"
+#include "hf_llama_weight_map.h"
+#include "safetensors_reader.h"
 #include "weight_loader.h"
+
+#include <fstream>
+#include <string>
+#include <unordered_set>
+#include <vector>
 
 // 按 ModelConfig 在 device 上为 embed、各层 Linear/RMSNorm、final norm、lm_head
 // 等分配并持有显存地址；immutable GPU 权重容器
@@ -50,6 +57,74 @@ static int model_config_matches(const ModelConfig *a, const ModelConfig *b) {
         return 0;
     }
     return 1;
+}
+
+static int parse_config_txt_file(const char *path, ModelConfig *cfg) {
+    if (path == nullptr || cfg == nullptr) {
+        return -1;
+    }
+    std::ifstream in(path);
+    if (!in.is_open()) {
+        return -1;
+    }
+    ModelConfig parsed{};
+    std::string line;
+    while (std::getline(in, line)) {
+        if (line.empty() || line[0] == '#') {
+            continue;
+        }
+        const auto eq = line.find('=');
+        if (eq == std::string::npos) {
+            return -1;
+        }
+        const std::string key = line.substr(0, eq);
+        const std::string value = line.substr(eq + 1);
+        if (key == "hidden_size") {
+            parsed.hidden_size = std::atoi(value.c_str());
+        } else if (key == "intermediate_size") {
+            parsed.intermediate_size = std::atoi(value.c_str());
+        } else if (key == "num_layers") {
+            parsed.num_layers = std::atoi(value.c_str());
+        } else if (key == "num_q_heads") {
+            parsed.num_q_heads = std::atoi(value.c_str());
+        } else if (key == "num_kv_heads") {
+            parsed.num_kv_heads = std::atoi(value.c_str());
+        } else if (key == "head_dim") {
+            parsed.head_dim = std::atoi(value.c_str());
+        } else if (key == "vocab_size") {
+            parsed.vocab_size = std::atoi(value.c_str());
+        } else if (key == "max_seq_len") {
+            parsed.max_seq_len = std::atoi(value.c_str());
+        } else if (key == "freq_base") {
+            parsed.freq_base = static_cast<float>(std::atof(value.c_str()));
+        } else if (key == "rms_norm_epsilon") {
+            parsed.rms_norm_epsilon = static_cast<float>(std::atof(value.c_str()));
+        } else if (key == "tie_word_embeddings") {
+            parsed.tie_word_embeddings = std::atoi(value.c_str());
+        } else {
+            return -1;
+        }
+    }
+    return model_config_validate(&parsed) == 0 ? (*cfg = parsed, 0) : -1;
+}
+
+static int read_config_for_safetensors_path(const char *path, ModelConfig *cfg) {
+    if (path == nullptr || cfg == nullptr) {
+        return -1;
+    }
+    std::string file_path(path);
+    const auto slash = file_path.find_last_of("/\\");
+    const std::string dir =
+        slash == std::string::npos ? std::string(".") : file_path.substr(0, slash);
+    const std::string config_txt = dir + "/config.txt";
+    const std::string config_json = dir + "/config.json";
+
+    std::ifstream txt_in(config_txt);
+    if (txt_in.good()) {
+        txt_in.close();
+        return parse_config_txt_file(config_txt.c_str(), cfg);
+    }
+    return hf_llama_parse_config_json(config_json.c_str(), cfg);
 }
 
 static int copy_host_tensor_to_device(void *d_dst, size_t dst_bytes, const HostTensor *host_tensor,
@@ -358,6 +433,187 @@ WeightDtype transformer_model_get_weight_dtype(const TransformerModel *model) {
         return WEIGHT_DTYPE_F32;
     }
     return model->weight_dtype;
+}
+
+struct HfStreamLoadCtx {
+    TransformerModel *model = nullptr;
+    std::unordered_set<std::string> loaded_names;
+    int num_loaded = 0;
+};
+
+static int layer_suffix_index(const char *suffix) {
+    static const char *k_suffixes[9] = {"w_q",
+                                        "w_k",
+                                        "w_v",
+                                        "w_o",
+                                        "w_gate",
+                                        "w_up",
+                                        "w_down",
+                                        "w_input_layernorm",
+                                        "w_post_attention_layernorm"};
+    for (int i = 0; i < 9; ++i) {
+        if (std::strcmp(suffix, k_suffixes[i]) == 0) {
+            return i;
+        }
+    }
+    return -1;
+}
+
+static float *device_ptr_for_internal_name(TransformerModel *model, const char *internal_name,
+                                           size_t *out_bytes) {
+    if (model == nullptr || internal_name == nullptr || out_bytes == nullptr) {
+        return nullptr;
+    }
+    const int elem = weight_dtype_elem_bytes(model->weight_dtype);
+    if (elem <= 0) {
+        return nullptr;
+    }
+
+    if (std::strcmp(internal_name, "embed") == 0) {
+        *out_bytes = static_cast<size_t>(model->config.vocab_size) * model->config.hidden_size *
+                     static_cast<size_t>(elem);
+        return model->d_embed;
+    }
+    if (std::strcmp(internal_name, "final_norm") == 0) {
+        *out_bytes = static_cast<size_t>(model->config.hidden_size) * static_cast<size_t>(elem);
+        return model->d_w_final_norm;
+    }
+    if (std::strcmp(internal_name, "lm_head") == 0) {
+        if (model->lm_head_tied) {
+            return nullptr;
+        }
+        *out_bytes = static_cast<size_t>(model->config.vocab_size) * model->config.hidden_size *
+                     static_cast<size_t>(elem);
+        return model->d_lm_head;
+    }
+
+    if (std::strncmp(internal_name, "layer", 5) != 0) {
+        return nullptr;
+    }
+    const char *dot = std::strchr(internal_name, '.');
+    if (dot == nullptr) {
+        return nullptr;
+    }
+    const int layer_idx = std::atoi(internal_name + 5);
+    const char *suffix = dot + 1;
+    const int suffix_idx = layer_suffix_index(suffix);
+    if (layer_idx < 0 || layer_idx >= model->config.num_layers || suffix_idx < 0) {
+        return nullptr;
+    }
+
+    size_t bytes[9]{};
+    if (compute_layer_weight_bytes(&model->config, elem, bytes) != 0) {
+        return nullptr;
+    }
+    TransformerLayerWeights *layer = &model->layers[layer_idx];
+    float *d_ptrs[9] = {layer->d_w_q,
+                        layer->d_w_k,
+                        layer->d_w_v,
+                        layer->d_w_o,
+                        layer->d_w_gate,
+                        layer->d_w_up,
+                        layer->d_w_down,
+                        layer->d_w_input_layernorm,
+                        layer->d_w_post_attention_layernorm};
+    *out_bytes = bytes[suffix_idx];
+    return d_ptrs[suffix_idx];
+}
+
+// 这就是传给 safetensors_stream_file 的那个函数。它不是对象。读盘那边每拿出
+// 一张表，就会调用这里一次。user_data 才是带着 Model 指针的上下文。
+static int hf_stream_load_callback(const HostTensor *hf_tensor, void *user_data) {
+    auto *ctx = static_cast<HfStreamLoadCtx *>(user_data);
+    if (ctx == nullptr || ctx->model == nullptr || hf_tensor == nullptr) {
+        return -1;
+    }
+
+    HostTensor mapped{};
+    const int map_rc = hf_llama_map_single_host_tensor(hf_tensor, &mapped);
+    if (map_rc == 1) {
+        return 0;
+    }
+    if (map_rc != 0 || mapped.name == nullptr) {
+        hf_llama_host_tensor_free(&mapped);
+        return -1;
+    }
+
+    if (ctx->loaded_names.count(mapped.name) != 0) {
+        std::fprintf(stderr, "transformer_model_load_hf_llama_safetensors: duplicate %s\n",
+                     mapped.name);
+        hf_llama_host_tensor_free(&mapped);
+        return -1;
+    }
+
+    size_t dst_bytes = 0;
+    float *d_dst = device_ptr_for_internal_name(ctx->model, mapped.name, &dst_bytes);
+    // 名字已经映射成功，却找不到 GPU 槽，说明文件和 create 时的层数对不上。
+    // 以前这里会 return 0，等于假装这张表不存在、继续读下一张。cudaMalloc
+    // 出来的槽仍是未初始化内存，后面一乘就会出 NaN。现在改为打印错误并
+    // return -1，让整次 load 失败。
+    if (d_dst == nullptr) {
+        std::fprintf(stderr, "transformer_model_load_hf_llama_safetensors: no device slot for %s\n",
+                     mapped.name);
+        hf_llama_host_tensor_free(&mapped);
+        return -1;
+    }
+
+    if (copy_host_tensor_to_device(d_dst, dst_bytes, &mapped, ctx->model->weight_dtype,
+                                   mapped.name) != 0) {
+        hf_llama_host_tensor_free(&mapped);
+        return -1;
+    }
+
+    ctx->loaded_names.insert(mapped.name);
+    ctx->num_loaded += 1;
+    hf_llama_host_tensor_free(&mapped);
+    return 0;
+}
+
+int transformer_model_load_hf_llama_safetensors(TransformerModel *model, const char *path) {
+    if (model == nullptr || path == nullptr) {
+        return -1;
+    }
+    if (model->weights_loaded) {
+        std::fprintf(stderr,
+                     "transformer_model_load_hf_llama_safetensors: weights already loaded\n");
+        return -1;
+    }
+
+    ModelConfig file_cfg{};
+    if (read_config_for_safetensors_path(path, &file_cfg) != 0) {
+        std::fprintf(stderr,
+                     "transformer_model_load_hf_llama_safetensors: config.txt/config.json missing "
+                     "or invalid\n");
+        return -1;
+    }
+    if (!model_config_matches(&model->config, &file_cfg)) {
+        std::fprintf(stderr, "transformer_model_load_hf_llama_safetensors: ModelConfig mismatch\n");
+        return -1;
+    }
+
+    NVTX_RANGE("load_hf_llama_stream");
+    HfStreamLoadCtx ctx{};
+    ctx.model = model;
+    // 这里只交出函数地址，还不调用。实参在 safetensors_stream_file 循环里才填：
+    // callback(&hf_tensor, user_data)。
+    if (safetensors_stream_file(path, hf_stream_load_callback, &ctx) != 0) {
+        return -1;
+    }
+    // 每一层 9 张表，加上 embed 和 final_norm。如果 lm_head 没有和 embed 绑在一起，
+    // 还要再加一张。TinyLlama 22 层且不 tie 时，总数是 201。
+    // 只检查 num_loaded 大于 0 不够，漏几层也会被当成 load 成功。
+    const int expected = model->config.num_layers * 9 + 2 + (model->lm_head_tied ? 0 : 1);
+    if (ctx.num_loaded != expected) {
+        std::fprintf(stderr,
+                     "transformer_model_load_hf_llama_safetensors: loaded %d tensors, expected %d "
+                     "(layers=%d tied=%d)\n",
+                     ctx.num_loaded, expected, model->config.num_layers,
+                     model->lm_head_tied ? 1 : 0);
+        return -1;
+    }
+
+    model->weights_loaded = true;
+    return 0;
 }
 
 int transformer_model_load_weights(TransformerModel *model, const WeightLoadResult *loaded) {

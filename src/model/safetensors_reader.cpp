@@ -385,21 +385,18 @@ static uint16_t float_bits_to_fp16_bits(uint32_t f) {
         const uint16_t half = static_cast<uint16_t>(((rounded - 0x38000000u) >> 13) & 0x7fffu);
         return static_cast<uint16_t>(sign | half);
     }
-    // 太小，flush 到 0（权重几乎不会落到 half 非正规）
-    if (abs_bits < 0x33000000u) {
-        return sign;
-    }
-    // half 非正规
-    const int32_t exp = static_cast<int32_t>(abs_bits >> 23);
-    uint32_t mant = (abs_bits & 0x7fffffu) | 0x800000u;
-    const int32_t shift = 113 - exp;
-    uint32_t denorm = mant >> shift;
-    const uint32_t remainder = mant & ((1u << shift) - 1u);
-    const uint32_t halfway = 1u << (shift - 1);
-    if (remainder > halfway || (remainder == halfway && (denorm & 1u) != 0u)) {
-        denorm += 1u;
-    }
-    return static_cast<uint16_t>(sign | denorm);
+    // 当前这个数的绝对值已经小于 F16 正规数能表示的最小值，大约是 6.1e-5。
+    // 因为这里转的是模型权重，所以我们把这样的数存成 0。
+    //
+    // 举例：layer0 里有一项磁盘上的 BF16 值是 -2.6e-5，它的 bits 是 0xB7DB。
+    // 正确结果应该是带符号的 0。旧的 denormal 分支把 23 位尾数 0xDB0000 只右移
+    // 2 位，得到 0x36C000，再截成 16 位后变成 0xC000。0xC000 在 F16 里表示
+    // -2.0，并不是一个很小的数。另一些权重截完低 16 位之后碰巧等于 Inf
+    // 的编码 0x7C00。GPU 上那一项变成无穷，Linear 再一乘，22 层 prefill 的
+    // logits 就全部变成 NaN。
+    //
+    // 因此这里不再试图收成 F16 非正规数。
+    return sign;
 }
 
 // 例：BF16 0x3F80 是 1.0；左移 16 位得到 f32 1.0，再转成 half 0x3C00。
@@ -570,5 +567,148 @@ extern "C" int safetensors_read_file(const char *path, HostTensor **out_tensors,
     // step 5：输出所有权交给调用方
     *out_tensors = tensors;
     *out_num_tensors = static_cast<int>(metas.size());
+    return 0;
+}
+
+static void safetensors_free_host_tensor_fields(HostTensor *tensor) {
+    if (tensor == nullptr) {
+        return;
+    }
+    free(tensor->name);
+    free(tensor->data);
+    free(tensor->dims);
+    std::memset(tensor, 0, sizeof(*tensor));
+}
+
+static int meta_to_host_tensor_from_disk(const SafetensorsMeta &meta, const uint8_t *disk_data,
+                                         size_t disk_bytes, HostTensor *tensor) {
+    const int disk_elem = disk_dtype_elem_bytes(meta.dtype);
+    if (disk_elem < 0) {
+        std::fprintf(stderr, "safetensors_stream_file: unsupported dtype %s for tensor %s\n",
+                     meta.dtype.c_str(), meta.name.c_str());
+        return -1;
+    }
+    const int64_t numel = shape_numel(meta.shape);
+    if (numel < 0) {
+        return -1;
+    }
+    const size_t expected_disk_bytes = static_cast<size_t>(numel) * static_cast<size_t>(disk_elem);
+    if (disk_bytes != expected_disk_bytes) {
+        return -1;
+    }
+
+    const WeightDtype stored_dtype = (meta.dtype == "F32") ? WEIGHT_DTYPE_F32 : WEIGHT_DTYPE_F16;
+    const int stored_elem = weight_dtype_elem_bytes(stored_dtype);
+    const size_t stored_bytes = static_cast<size_t>(numel) * static_cast<size_t>(stored_elem);
+
+    std::memset(tensor, 0, sizeof(*tensor));
+    tensor->name = duplicate_c_string(meta.name.c_str());
+    if (tensor->name == nullptr) {
+        return -1;
+    }
+    tensor->ndim = static_cast<int>(meta.shape.size());
+    if (tensor->ndim <= 0 || tensor->ndim > 8) {
+        safetensors_free_host_tensor_fields(tensor);
+        return -1;
+    }
+    tensor->dims =
+        static_cast<int64_t *>(std::malloc(static_cast<size_t>(tensor->ndim) * sizeof(int64_t)));
+    if (tensor->dims == nullptr) {
+        safetensors_free_host_tensor_fields(tensor);
+        return -1;
+    }
+    for (int i = 0; i < tensor->ndim; ++i) {
+        tensor->dims[i] = meta.shape[static_cast<size_t>(i)];
+    }
+    tensor->data = std::malloc(stored_bytes);
+    if (tensor->data == nullptr) {
+        safetensors_free_host_tensor_fields(tensor);
+        return -1;
+    }
+    tensor->dtype = stored_dtype;
+
+    if (meta.dtype == "BF16") {
+        uint16_t *fp16_dst = static_cast<uint16_t *>(tensor->data);
+        for (int64_t i = 0; i < numel; ++i) {
+            uint16_t bf16 = 0;
+            std::memcpy(&bf16, disk_data + static_cast<size_t>(i) * 2, sizeof(bf16));
+            fp16_dst[i] = bf16_bits_to_fp16_bits(bf16);
+        }
+    } else {
+        std::memcpy(tensor->data, disk_data, stored_bytes);
+    }
+    return 0;
+}
+
+// 流式读 safetensors：循环里每次只持有当前这一张表。
+//
+// 它和 safetensors_read_file 读的是同一种文件，差别只在峰值。read_file 会把
+// 整份 data blob 留在 host。create_model 此时已经 cudaMalloc 了约 2.1GB 权重槽。
+// 若再保留一份 2.2GB 的文件副本，统一内存过不去。本函数读完一张之后，调用
+// 参数 callback 指向的那个函数，等它返回就把这张表的 host 内存释放掉。
+// 峰值大约是 GPU 权重加上当前最大的一张表，例如 embed 大约 125MB。
+//
+// 注意：它不决定 session 池有多大。max_seq_len 仍然由 create_model 的配置决定。
+extern "C" int safetensors_stream_file(const char *path, SafetensorsStreamCallback callback,
+                                       void *user_data) {
+    if (path == nullptr || callback == nullptr) {
+        return -1;
+    }
+
+    std::ifstream in(path, std::ios::binary);
+    if (!in.is_open()) {
+        return -1;
+    }
+    in.seekg(0, std::ios::end);
+    const std::streamoff file_size = in.tellg();
+    if (file_size < 8) {
+        return -1;
+    }
+    in.seekg(0, std::ios::beg);
+
+    uint64_t header_size = 0;
+    if (!in.read(reinterpret_cast<char *>(&header_size), sizeof(header_size))) {
+        return -1;
+    }
+    if (header_size == 0 || static_cast<std::streamoff>(8 + header_size) > file_size) {
+        return -1;
+    }
+
+    std::string header_json(static_cast<size_t>(header_size), '\0');
+    if (!in.read(header_json.data(), static_cast<std::streamsize>(header_size))) {
+        return -1;
+    }
+
+    std::vector<SafetensorsMeta> metas;
+    if (parse_header_tensors(header_json.data(), header_json.size(), &metas) != 0) {
+        return -1;
+    }
+
+    const int64_t data_base = static_cast<int64_t>(8 + header_size);
+    for (const SafetensorsMeta &meta : metas) {
+        const size_t disk_bytes = static_cast<size_t>(meta.data_end - meta.data_begin);
+        std::vector<uint8_t> disk_buf(disk_bytes);
+        in.seekg(data_base + static_cast<std::streamoff>(meta.data_begin), std::ios::beg);
+        if (disk_bytes > 0 && !in.read(reinterpret_cast<char *>(disk_buf.data()),
+                                       static_cast<std::streamsize>(disk_bytes))) {
+            return -1;
+        }
+
+        HostTensor hf_tensor{};
+        if (meta_to_host_tensor_from_disk(meta, disk_buf.data(), disk_bytes, &hf_tensor) != 0) {
+            safetensors_free_host_tensor_fields(&hf_tensor);
+            return -1;
+        }
+
+        // 这里就是把当前这张表交给调用方。callback 是函数指针，不是对象。
+        // 整模路径里它指向 hf_stream_load_callback；user_data 指向那个函数要用的
+        // HfStreamLoadCtx。调用返回后下一行立刻释放 hf_tensor，所以被调用的函数
+        // 必须在返回前把需要留下的数据拷走。
+        const int cb_rc = callback(&hf_tensor, user_data);
+        safetensors_free_host_tensor_fields(&hf_tensor);
+        if (cb_rc != 0) {
+            return cb_rc < 0 ? -1 : 0;
+        }
+    }
     return 0;
 }

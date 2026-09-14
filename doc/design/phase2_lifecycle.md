@@ -540,6 +540,8 @@ load 之后 `dtype=F16`，`data` 是 8 字节 half，值仍是这四个数（它
 
 API helper：`weight_dtype_elem_bytes` / `host_tensor_numel` / `host_tensor_nbytes`（`weight_loader.h`）。
 
+22 层整模不要走 `safetensors_read_file` 那种整文件留在 host 的路径。生产入口是 `transformer_model_load_hf_llama_safetensors`，读盘用 `safetensors_stream_file`。callback 怎么传、和 `max_seq_len` 的差别、以及 Orin 上的 NaN / OOM 记录，见 [`../guide/stream_safetensors_load.md`](../guide/stream_safetensors_load.md)。绝对值小于大约 6.1e-5 的 BF16，在 `float_bits_to_fp16_bits` 里存成 0，避免旧 denormal 分支写出 Inf。
+
 ### 6.2 Model：GPU 存 FP16 权重（本步）
 
 `weight_dtype` 是 **Model 字段**，**create 时定死**，不进 `ModelConfig`（那 11 项仍是结构超参）。

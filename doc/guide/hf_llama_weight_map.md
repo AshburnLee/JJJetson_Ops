@@ -164,3 +164,9 @@ export JJ_HF_LLAMA_SLICE_DIR=/home/junhui/workspace/moe/JJJetson_Ops/models/tiny
 ~~~
 
 T=4 应对上 last-token argmax=6415。FA 的 QKV 是 fp16，和 HF 全 F32 不会 bitwise 相同；实测 `max_abs` 大约 `3.6e-3`，测试 `atol=rtol=1e-2`。差到十几说明结构又错了（以前 Linear 多转一次就是那种量级），不要把 tol 放到 20。
+
+---
+
+## 22 层整模
+
+2 层切片仍然可以走整文件读进 host 的旧路径，因为 876MB 的 F32 切片在 Orin 上峰值还过得去。22 层 F16 不行。生产入口改成 `transformer_model_load_hf_llama_safetensors`，一次只处理一张表。callback 怎么传、以及 load 被杀和 logits 全 NaN 的记录，见 [`stream_safetensors_load.md`](stream_safetensors_load.md)。验收测试是 `tests/test_tinyllama_22layer_f16_orin.py`。

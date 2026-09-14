@@ -33,6 +33,7 @@ API 契约、算子 device API、集成数据流、walkthrough 示例。
 | [fixture_structure.md](guide/fixture_structure.md) | Weight fixture 目录：`config.txt` / `manifest.txt` / `.f32` 格式与 tensor 命名 |
 | [hf_llama_weight_map.md](guide/hf_llama_weight_map.md) | HF Llama 名映射；步骤 4 切片、dump logits、Engine 对比 |
 | [understand_safetensors.md](guide/understand_safetensors.md) | 读本地 HF checkpoint：config.json；safetensors 为何 safe、文件三截宏观切片 |
+| [stream_safetensors_load.md](guide/stream_safetensors_load.md) | 22 层流式 load、callback 函数指针、Orin 上 OOM 与 NaN 的记录 |
 | [generate_loop_device_api.md](guide/generate_loop_device_api.md) | GenerateLoop + Sampler（CUDA top-k/top-p/temperature）；NVTX 树 |
 | [tokenizer_api.md](guide/tokenizer_api.md) | 引擎外 Tokenizer：encode / decode / generate_text（Python） |
 | [orin_vram_budget.md](guide/orin_vram_budget.md) | Orin 显存账 + `vram_probe_me` 探针 API |

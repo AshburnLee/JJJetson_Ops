@@ -133,16 +133,9 @@ PYBIND11_MODULE(transformer_model_me, m) {
         "load_weights_from_safetensors_hf_llama",
         [](uintptr_t model_handle, const std::string &safetensors_path) {
             TransformerModel *model = reinterpret_cast<TransformerModel *>(model_handle);
-            WeightLoadResult loaded{};
-            weight_load_result_init(&loaded);
-            if (weight_loader_load_safetensors_hf_llama(safetensors_path.c_str(), &loaded) != 0) {
-                throw std::runtime_error("weight_loader_load_safetensors_hf_llama failed");
+            if (transformer_model_load_hf_llama_safetensors(model, safetensors_path.c_str()) != 0) {
+                throw std::runtime_error("transformer_model_load_hf_llama_safetensors failed");
             }
-            if (transformer_model_load_weights(model, &loaded) != 0) {
-                weight_load_result_destroy(&loaded);
-                throw std::runtime_error("transformer_model_load_weights failed");
-            }
-            weight_load_result_destroy(&loaded);
         },
         py::arg("model_handle"), py::arg("safetensors_path"),
         "Test wrapper: host I/O around load_safetensors_hf_llama then "

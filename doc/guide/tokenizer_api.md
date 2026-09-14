@@ -118,4 +118,12 @@ cd JJJetson_Ops
 ./run_tests.sh --suite test_text_generate_e2e.py --case test_text_generate_e2e_tinyllama_slice
 ~~~
 
+22 层 F16 整模、文本进文本出的产品脚本是 `py/run_tinyllama_22layer.py`。它会 create F16 Model、流式 load、create Engine，再用 tokenizer 和 GenerateLoop 生成。默认用户句子是：介绍你自己。
+
+~~~bash
+cd JJJetson_Ops
+PYTHONPATH=python:py python py/run_tinyllama_22layer.py
+PYTHONPATH=python:py python py/run_tinyllama_22layer.py --prompt 介绍你自己 --max-new 64
+~~~
+
 说明：2 层 F32 切片 + greedy 的生成内容可能不可读；本测验收的是**文本链能走通**，不是对话质量。整模质量依赖 roadmap 模块 6 量化。

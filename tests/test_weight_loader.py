@@ -339,6 +339,29 @@ def test_load_safetensors_bf16_to_f16():
             os.remove(st_path)
 
 
+def test_load_safetensors_bf16_tiny_flush_to_zero():
+    """比 F16 正规数下限更小的 BF16，必须存成 0，不能变成 Inf 或 NaN。"""
+    values = np.array([[1.0e-5, -2.6e-5], [8.7e-6, 1.0e-4]], dtype=np.float32)
+    st_path = tempfile.mktemp(suffix=".safetensors")
+    try:
+        write_safetensors_file(st_path, {"w": values}, dtype="BF16")
+        loaded = weight_loader_me.load_safetensors(st_path)
+        got = loaded["tensors"]["w"]
+        if got.dtype != np.float16:
+            raise AssertionError(f"tiny bf16 dtype mismatch got={got.dtype}")
+        if not np.isfinite(got).all():
+            raise AssertionError(f"tiny bf16 produced non-finite F16: {got}")
+        # 1e-4 大于 F16 正规数下限约 6.1e-5，所以这一项应该还在。更小的三项必须是 0。
+        if got[0, 0] != 0 or got[0, 1] != 0 or got[1, 0] != 0:
+            raise AssertionError(f"expected flush-to-zero for subnormals, got={got}")
+        if got[1, 1] == 0:
+            raise AssertionError(f"1e-4 should stay a half normal, got={got[1, 1]}")
+        print("Passed test_load_safetensors_bf16_tiny_flush_to_zero")
+    finally:
+        if os.path.exists(st_path):
+            os.remove(st_path)
+
+
 def test_load_safetensors_hf_llama_f16():
     """HF 名映射 + lm_head 转置在 F16 上按元素搬，不升成 F32。"""
     tensors = {
@@ -403,5 +426,6 @@ if __name__ == "__main__":
     test_hf_llama_config_json()
     test_load_safetensors_f16()
     test_load_safetensors_bf16_to_f16()
+    test_load_safetensors_bf16_tiny_flush_to_zero()
     test_load_safetensors_hf_llama_f16()
     test_load_safetensors_rejects_unsupported_dtype()

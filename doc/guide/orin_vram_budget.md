@@ -107,8 +107,8 @@ FP16 整模 **不会** 与 F32 ref 逐点对齐；验收先是 **不 OOM + 短 g
 
 1. 写本账 + roadmap 步骤（本文）
 2. 落地 `print_cuda_mem` / 静态估算，先在 **现有 2 层 F32** 上把探针跑通
-3. Loader / Model / Linear·embed·lm_head·RMSNorm 已能走 F16 权重 + F32 激活。下一步：22 层 TinyLlama + 短 generate + 显存探针
-4. 加载 **22 层 FP16**（可由 HF BF16 转），打印显存，短 generate
+3. Loader / Model / Linear·embed·lm_head·RMSNorm 已能走 F16 权重 + F32 激活
+4. 22 层验收：`tests/test_tinyllama_22layer_f16_orin.py`（load + print_mem + 短 generate；缺整模则 skip）。流式 load、callback、以及 load 峰值和 NaN 的记录见 [`stream_safetensors_load.md`](stream_safetensors_load.md)。
 5. 若仍放不下 -> INT8/INT4，再测
 
 清单勾选见 **roadmap-phase2.mdc** 模块 6。

@@ -26,4 +26,4 @@ foreach(t rope_model kv_cache_model weight_loader_model transformer_model)
   endif()
 endforeach()
 
-target_link_libraries(transformer_model PRIVATE rope_model)
+target_link_libraries(transformer_model PRIVATE rope_model weight_loader_model)
