@@ -16,6 +16,8 @@ constexpr int kWmmaK = 16;
 constexpr int kWmmaRows = 32;
 constexpr int kKvTokenTile = 32;
 constexpr int kMaxQTokensPerBlock = kWmmaRows / 2; // 每 block 2 个 Q head
+static_assert(kMaxQTokensPerBlock == FA_DOUBLE_BUFFER_MAX_Q_TOKENS,
+              "keep FA_DOUBLE_BUFFER_MAX_Q_TOKENS in sync with kWmmaRows / 2");
 
 template <int HEAD_DIM> struct HeadConsts {
     static constexpr int kHeadDim = HEAD_DIM;

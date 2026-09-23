@@ -2,17 +2,19 @@
 
 #include <stdio.h>
 
+#include "fa.h"
 #include "inference_engine.h"
 #include "nvtx_range.h"
 #include "transformer_model.h"
 
-// Module 4 GenerateLoop 生产入口：在已有 Engine session 上跑完 [prefill 一次 + decode 若干次]，
+// Module 4 GenerateLoop 生产入口：在已有 Engine session 上跑完 [prefill + decode 若干次]，
 // 把新生成的 token id 写进 out_token_ids，返回实际生成个数。
 //
 // Big picture 里它在哪？
 //   Loader / Model(权重) / Engine.create 都已经做完；
 //   调用方把 InferenceEngine* 借给 [本函数]，本函数只驱动循环和停条件。
-//   每步调 ie_forward_token_sample（forward + 采样 + D2H token），
+//   prefill 中间段调 ie_forward_token_last_logits（只写 KV）；
+//   最后一段和 decode 调 ie_forward_token_sample（采样 + D2H 一个 token）。
 //   本文件不碰 stream / memcpy / sampler kernel。
 //   不 own Engine / KV / 权重，也不 create、destroy、reset session。
 //   对照：Engine 的 forward_token_device 是单步；本函数是把单步串成一次 generate。
@@ -21,7 +23,9 @@
 // 函数内部顺序（例：prompt_ids=[3,17,42]，prompt_len=3，max_new_tokens=6，eos 关闭）：
 //   INPUT：cache_len=0，out 空
 //   step 0. 校验指针、max_new、采样超参；prompt 与 [prompt+max_new-1] 不得超 max_seq
-//   step 1. prefill：T=3、pos 从 0。Engine sample 一步，cache_len 变成 3，得到 x0
+//   step 1. prefill：把 prompt 按 FA 上限切段写 KV。T=3 时只有一段，sample 一步，
+//           cache_len 变成 3，得到 x0。T=24 时先 last_logits 写 [0, 16)，再 sample
+//           写 [16, 24)。中间段不采样、不把 logits 搬回 host。
 //   step 2. out[0]=x0。若 x0 等于 eos_token_id（且 eos>=0）则到此返回 1
 //   step 3. decode 循环 step=1..5：每次 T=1，pos=当前 cache_len，输入是上一步的 token。
 //           第 1 次 decode 输入 x0、cache_len=3；得到 x1，cache_len 变成 4；依此类推。
@@ -62,13 +66,31 @@ extern "C" int generate_loop_run(InferenceEngine *engine, const int *prompt_toke
 
     int num_generated = 0;
     int next_token = 0;
-    // step 1：prefill，T=prompt_len，pos 从 0；采出第一个新 token
+    // step 1：prefill。FA 一次最多吃 FA_DOUBLE_BUFFER_MAX_Q_TOKENS 个 query。
+    // prompt 更长就按段写 KV，例如 24 个 token：先写 [0, 16)，再写 [16, 24)。
+    // 中间段只走 last_logits，logits 留在 GPU；最后一段才 sample，回 host 一个 id。
     {
         NVTX_RANGE("prefill");
-        if (ie_forward_token_sample(engine, prompt_token_ids, prompt_len, 0, top_k, temperature,
-                                    top_p, seed, &next_token) != 0) {
-            fprintf(stderr, "generate_loop_run: prefill forward failed\n");
-            return -1;
+        int offset = 0;
+        while (offset < prompt_len) {
+            int n = prompt_len - offset;
+            if (n > FA_DOUBLE_BUFFER_MAX_Q_TOKENS) {
+                n = FA_DOUBLE_BUFFER_MAX_Q_TOKENS;
+            }
+            const int cache_len = ie_kv_cache_len(engine);
+            const int last_chunk = (offset + n == prompt_len);
+            if (!last_chunk) {
+                if (ie_forward_token_last_logits(engine, prompt_token_ids + offset, n, cache_len) !=
+                    0) {
+                    fprintf(stderr, "generate_loop_run: prefill chunk forward failed\n");
+                    return -1;
+                }
+            } else if (ie_forward_token_sample(engine, prompt_token_ids + offset, n, cache_len,
+                                               top_k, temperature, top_p, seed, &next_token) != 0) {
+                fprintf(stderr, "generate_loop_run: prefill forward failed\n");
+                return -1;
+            }
+            offset += n;
         }
     }
     // step 2：写入 out[0]；prefill 就碰到 EOS 则不进 decode

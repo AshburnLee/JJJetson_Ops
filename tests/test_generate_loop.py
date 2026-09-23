@@ -95,6 +95,21 @@ def _cleanup(model: int, engine: int, fixture_dir: str) -> None:
     os.rmdir(fixture_dir)
 
 
+def test_generate_loop_chunked_prefill_over_fa_max() -> None:
+    """prompt 长过 FA 一次 launch 上限时，GenerateLoop 应自己切段写 KV。"""
+    model, engine, fixture_dir = _setup_engine()
+    try:
+        prompt_len = 20
+        prompt = np.arange(1, prompt_len + 1, dtype=np.int32)
+        max_new = 2
+        out = generate_loop_me.generate(engine, prompt, max_new, top_k=1, seed=0)
+        assert len(out) == max_new
+        assert inference_engine_me.kv_cache_len(engine) == prompt_len + max_new - 1
+        print("Passed test_generate_loop_chunked_prefill_over_fa_max")
+    finally:
+        _cleanup(model, engine, fixture_dir)
+
+
 def test_generate_loop_binding_prefill_decode() -> None:
     model, engine, fixture_dir = _setup_engine()
     try:
@@ -288,6 +303,7 @@ def test_generate_top_p_one_uses_top_k_path() -> None:
 
 
 if __name__ == "__main__":
+    test_generate_loop_chunked_prefill_over_fa_max()
     test_generate_loop_binding_prefill_decode()
     test_generate_loop_binding_eos_stop()
     test_sampler_top_k_host_in_top_set()

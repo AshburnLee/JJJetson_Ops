@@ -27,11 +27,11 @@ GenerateLoop 只借用 `InferenceEngine*`；session 里 KV 的增长、reset、d
 
 假设 prompt 长度 `prompt_len=3`，`max_new_tokens=2`，`eos_token_id=-1`（不启用 EOS 早停），`cache_len` 从 0 开始。
 
-**Step A — prefill（T=3）**
+**Step A — prefill**
 
-`generate_loop_run` 把 `prompt_token_ids[0..2]` 交给 `ie_forward_token_sample`：H2D 进 Engine pool，forward，在 GPU **最后一列** logits 上采样，D2H 一个 token id。
+`prompt_len=3` 时只有一段，`generate_loop_run` 把 `prompt_token_ids[0..2]` 交给 `ie_forward_token_sample`：H2D 进 Engine pool，forward，在 GPU **最后一列** logits 上采样，D2H 一个 token id。此时 `kv_cache_len` 变为 3。
 
-此时 Engine 里 `kv_cache_len` 变为 3。
+生产 FA 一次最多吃 16 个 query（`FA_DOUBLE_BUFFER_MAX_Q_TOKENS`）。prompt 更长时，GenerateLoop 在 C++ 里按段写 KV。例如 24 个 token：先 `ie_forward_token_last_logits` 写 `[0, 16)`，再 `ie_forward_token_sample` 写 `[16, 24)`。中间段不采样、不把整张 logits 搬回 host。调用方仍然一次交出整段 prompt。
 
 **Step B — 第一个新 token**
 
@@ -48,7 +48,7 @@ GenerateLoop 只借用 `InferenceEngine*`；session 里 KV 的增长、reset、d
 - 已生成 `max_new_tokens` 个 -> 返回；
 - 或某步 `next == eos_token_id`（且 `eos_token_id >= 0`）-> 提前返回，已生成长度可能小于 `max_new_tokens`。
 
-token / logits / hidden / out_token 在 `ie_create` 按 max_seq 一次分配；T=1 layer workspace 也在 create 预热。GenerateLoop 每步只调 `forward_token_sample`。并行 top-k/top-p 仍是 TODO(perf-*)。
+token / logits / hidden / out_token 在 `ie_create` 按 max_seq 一次分配；T=1 layer workspace 也在 create 预热。GenerateLoop 的 decode 每步只调 `forward_token_sample`；长 prefill 的中间段走 `forward_token_last_logits`。并行 top-k/top-p 仍是 TODO(perf-*)。
 
 ---
 

@@ -14,6 +14,9 @@ extern "C" {
 // d_q/d_k/d_v/d_dst 均已在 GPU；stream 为 void*，实现处 static_cast 为 cudaStream_t
 
 // 生产 FA：fa_double_buffer.cu（WMMA + K/V 双缓冲 cp.async）
+// 一次 launch 的 query 个数上限。必须和 fa_double_buffer_kernel.cuh 里
+// kMaxQTokensPerBlock（kWmmaRows / 2）保持一致。GenerateLoop 按这个长度切 prefill。
+enum { FA_DOUBLE_BUFFER_MAX_Q_TOKENS = 16 };
 // layout (col-major): Q [head_dim, num_q_tokens, num_q_heads, 1]
 //                     K/V [head_dim, num_kv_tokens, num_kv_heads, 1]
 //                     dst [head_dim, num_q_tokens, num_q_heads, 1] fp32

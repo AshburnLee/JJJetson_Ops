@@ -1,10 +1,17 @@
 """用 22 层 TinyLlama F16 整模跑一次文本推理。
 
-把 Tokenizer、Model、Engine、GenerateLoop 串在一起。默认用户句子是：介绍你自己。
+这是生产入口。Tokenizer、Model、Engine 准备好之后，只调用
+generate_loop_me.generate。采样在 GPU 上完成，回 host 的只有新 token id。
+不要在这里调用 inference_engine_me.forward_token_host。那条路会把整张
+logits 拷回 host，只留给需要看整表的单测。
+
+默认用户句子是：介绍你自己。对话模板包完之后 prompt 常常超过 16 个 token。
+GenerateLoop 会在 C++ 里按 FA 上限切 prefill：先写 KV 的 [0, 16)，再写
+[16, 24)，后面同理。调用方一次交出整段 prompt 即可。
 
 在工程根目录、已经 build、conda 环境是 cuda-ops 时：
 
-    PYTHONPATH=python:py python py/run_tinyllama_22layer.py
+    python py/run_tinyllama_22layer.py
 """
 
 from __future__ import annotations
@@ -26,8 +33,6 @@ _DEFAULT_MODEL_REL = os.path.join("models", "hf_src", "TinyLlama__TinyLlama-1.1B
 _DEFAULT_PROMPT = "介绍你自己"
 _DEFAULT_MAX_SEQ = 256
 _DEFAULT_MAX_NEW = 64
-# 生产 FA 每个 block 最多 16 个 query token。prompt 更长时必须把 prefill 切开。
-_FA_MAX_Q_TOKENS = 16
 
 
 def _ops_root() -> str:
@@ -79,62 +84,6 @@ def _format_chat_prompt(tokenizer, user_text: str) -> str:
         return user_text
     messages = [{"role": "user", "content": user_text}]
     return apply(messages, tokenize=False, add_generation_prompt=True)
-
-
-def _forward_step(
-    engine,
-    token_ids: np.ndarray,
-    num_tokens: int,
-    cache_len: int,
-    vocab: int,
-) -> np.ndarray:
-    logits = np.zeros((vocab, num_tokens), dtype=np.float32, order="F")
-    inference_engine_me.forward_token_host(engine, num_tokens, cache_len, token_ids, logits)
-    if not np.isfinite(logits).all():
-        raise RuntimeError(f"logits not finite after forward T={num_tokens} cache_len={cache_len}")
-    return logits
-
-
-def _generate_chunked_prefill(
-    engine,
-    prompt_ids: list[int],
-    max_new_tokens: int,
-    vocab: int,
-    eos_id: int,
-) -> list[int]:
-    """prefill 按 FA 上限切开，decode 每次一个 token。top_k=1 时就是取最后一列 argmax。
-
-    GenerateLoop 会一次把整个 prompt 送给 FA。带对话模板的句子经常超过 16，
-    所以这条产品路径用 Engine.forward_token_host 自己串循环，采样规则和
-    generate_loop 在 top_k=1 时相同。
-    """
-    ids = np.array(prompt_ids, dtype=np.int32)
-    cache_len = 0
-    last_logits = None
-    offset = 0
-    while offset < ids.size:
-        n = min(_FA_MAX_Q_TOKENS, int(ids.size) - offset)
-        last_logits = _forward_step(engine, ids[offset : offset + n], n, cache_len, vocab)
-        cache_len += n
-        offset += n
-    if last_logits is None:
-        raise RuntimeError("empty prompt")
-
-    new_ids: list[int] = []
-    next_id = int(np.argmax(last_logits[:, -1]))
-    new_ids.append(next_id)
-    if next_id == eos_id:
-        return new_ids
-
-    for _ in range(1, max_new_tokens):
-        step = np.array([next_id], dtype=np.int32)
-        last_logits = _forward_step(engine, step, 1, cache_len, vocab)
-        cache_len += 1
-        next_id = int(np.argmax(last_logits[:, -1]))
-        new_ids.append(next_id)
-        if next_id == eos_id:
-            break
-    return new_ids
 
 
 def run_once(
@@ -192,26 +141,15 @@ def run_once(
             engine = inference_engine_me.create_engine(model)
             vram_probe_me.print_mem("infer_after_ie_create")
 
-            vocab = int(cfg["vocab_size"])
-            eos_id = hf_tokenizer.eos_token_id(tokenizer)
-            if len(prompt_ids) <= _FA_MAX_Q_TOKENS:
-                new_ids = generate_loop_me.generate(
-                    engine,
-                    np.array(prompt_ids, dtype=np.int32),
-                    max_new_tokens,
-                    eos_token_id=eos_id,
-                    top_k=top_k,
-                    seed=seed,
-                )
-            else:
-                if top_k != 1:
-                    raise ValueError(
-                        "prompt longer than FA max q tokens; this script only "
-                        "does greedy (top_k=1) chunked prefill"
-                    )
-                new_ids = _generate_chunked_prefill(
-                    engine, prompt_ids, max_new_tokens, vocab, eos_id
-                )
+            # 生产步进：GenerateLoop 在 GPU 上采样，回 host 只有新 token id。
+            new_ids = generate_loop_me.generate(
+                engine,
+                np.array(prompt_ids, dtype=np.int32),
+                max_new_tokens,
+                eos_token_id=hf_tokenizer.eos_token_id(tokenizer),
+                top_k=top_k,
+                seed=seed,
+            )
             completion = hf_tokenizer.decode(new_ids, tokenizer)
             vram_probe_me.print_mem("infer_after_generate")
             print(f"new_ids={list(new_ids)}")
