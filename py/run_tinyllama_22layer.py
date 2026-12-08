@@ -12,6 +12,10 @@ GenerateLoop 会在 C++ 里按 FA 上限切 prefill：先写 KV 的 [0, 16)，�
 在工程根目录、已经 build、conda 环境是 cuda-ops 时：
 
     python py/run_tinyllama_22layer.py
+
+跑完会打两行 timing。第一行是 Python 量的 load（create_model 到 create_engine）。
+第二行是 C++ GenerateLoop 量的 prefill / decode。decode 的每步毫秒和 tokens/s
+只统计 generate 循环里 T=1 的那些步，第一个新 token 算在 prefill 里。
 """
 
 from __future__ import annotations
@@ -21,6 +25,7 @@ import json
 import os
 import sys
 import tempfile
+import time
 
 import generate_loop_me
 import hf_tokenizer
@@ -133,15 +138,22 @@ def run_once(
         print(f"prompt_len={len(prompt_ids)} max_new={max_new_tokens} max_seq={max_seq_len}")
         vram_probe_me.print_mem("infer_before_create")
 
+        # load 墙钟：从建 Model 到 Engine create 返回。Tokenizer / encode 不算进去，
+        # 因为那是 CPU 词表，不是 GPU 热路径。prefill / decode 拆不开这一次 generate，
+        # 所以打开 JJ_GEN_TIMING，让 generate_loop_run 自己打印那两段。
+        t_load0 = time.perf_counter()
         model = transformer_model_me.create_model(**cfg, weight_dtype="f16")
         engine = None
         try:
             transformer_model_me.load_weights_from_safetensors_hf_llama(model, st_link)
             vram_probe_me.print_mem("infer_after_load")
             engine = inference_engine_me.create_engine(model)
+            load_ms = (time.perf_counter() - t_load0) * 1000.0
+            print(f"timing load_ms={load_ms:.1f}")
             vram_probe_me.print_mem("infer_after_ie_create")
 
             # 生产步进：GenerateLoop 在 GPU 上采样，回 host 只有新 token id。
+            os.environ["JJ_GEN_TIMING"] = "1"
             new_ids = generate_loop_me.generate(
                 engine,
                 np.array(prompt_ids, dtype=np.int32),

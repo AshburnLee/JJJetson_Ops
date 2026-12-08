@@ -11,36 +11,34 @@
 #     python py/run_tinyllama_22layer.py --prompt 介绍你自己 --max-new 64 --max-seq 256 --top-k 1 --seed 0
 #   SQLITE_NEED=true ./scripts/nsys_profile_python.sh <用户名@地址[:远程路径]> \
 #     python py/run_tinyllama_22layer.py --prompt 介绍你自己 --max-new 64
-# 脚本不写死任何 Windows 用户名或地址。只给 用户名@地址 时，远程路径是 D:nsys-space。
+# 拷贝目标必须作为第一个参数写在命令行上，脚本不读 .cridential.log、也不默认地址。
+# 本机可以把地址放在 gitignore 的 .cridential.log，source 之后把 $JJ_NSYS_WIN_SCP 传进来。
+# 只给 用户名@地址 时，远程路径是 D:nsys-space。
 # 这台 Windows OpenSSH 认的是 D:nsys-space（盘符和目录名中间不要 /）。
 # 终端里也可以写成 \D:\nsys-space，bash 会把反斜杠吃掉，实际送出去的就是 D:nsys-space。
-# 也可以先 export JJ_NSYS_WIN_SCP=用户名@地址[:远程路径]，这时第一个参数就是 python 命令。
 # 采完后终端会问 Windows 密码，只用来 scp .nsys-rep。密码不会写进文件，也不会打到屏幕上。
 set -euo pipefail
 
 usage() {
   echo "用法: $0 <用户名@地址[:远程路径]> <完整的 python 命令>" >&2
   echo "例:   $0 alice@192.0.2.10 python py/run_tinyllama_22layer.py --prompt 介绍你自己 --max-new 64 --max-seq 256 --top-k 1 --seed 0" >&2
-  echo "或:   JJ_NSYS_WIN_SCP=alice@192.0.2.10:D:nsys-space $0 python ..." >&2
+  echo "或:   source .cridential.log && $0 \"\$JJ_NSYS_WIN_SCP\" python ..." >&2
 }
 
 OPS_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 OUT_DIR="${JJ_NSYS_OUT_DIR:-/home/junhui/workspace/nsys-space}"
-WIN_SCP="${JJ_NSYS_WIN_SCP:-}"
 EXPORT_SQLITE=0
 if [[ "${SQLITE_NEED:-}" == "true" ]]; then
   EXPORT_SQLITE=1
 fi
 
-if [[ -z "${WIN_SCP}" ]]; then
-  if [[ $# -ge 1 && "$1" == *@* ]]; then
-    WIN_SCP="$1"
-    shift
-  else
-    echo "ERROR: 必须给出 Windows 拷贝目标：用户名@地址，或 用户名@地址:远程路径。" >&2
-    usage
-    exit 1
-  fi
+if [[ $# -ge 1 && "$1" == *@* ]]; then
+  WIN_SCP="$1"
+  shift
+else
+  echo "ERROR: 必须在命令行给出 Windows 拷贝目标：用户名@地址，或 用户名@地址:远程路径。" >&2
+  usage
+  exit 1
 fi
 if [[ "${WIN_SCP}" != *@*:* ]]; then
   WIN_SCP="${WIN_SCP}:D:nsys-space"

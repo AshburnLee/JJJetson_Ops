@@ -1,6 +1,6 @@
 # 整模流式 load 和 callback
 
-生产入口是 `transformer_model_load_hf_llama_safetensors`。读盘在 `safetensors_stream_file`，每张表怎么用由调用方通过函数指针告诉它。
+生产入口是 `transformer_model_load_hf_llama_safetensors`。Python 的 `load_weights_from_safetensors_hf_llama` 调的就是它，不是先 `load_safetensors_hf_llama` 再 `load_weights`。读盘在 `safetensors_stream_file`，每张表怎么用由调用方通过函数指针告诉它。打开 NVTX 时，这一整段是一块 `load_hf_llama_stream`。
 
 这份说明同时记下 22 层 TinyLlama 在 Orin 上踩过的坑。图纸里的 dtype 契约仍看 `phase2_lifecycle.md` §6.1。
 

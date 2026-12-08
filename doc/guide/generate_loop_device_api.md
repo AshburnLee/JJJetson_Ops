@@ -199,10 +199,36 @@ generate(engine_handle, prompt_token_ids, max_new_tokens, eos_token_id=-1, top_k
 
 ---
 
+## 墙钟分段（`JJ_GEN_TIMING`）
+
+`generate()` 签名不变。产品脚本要拆 prefill / decode 时，在调用前设置环境变量 `JJ_GEN_TIMING=1`。`generate_loop_run` 会在成功返回前向 stdout 打一行：
+
+~~~
+timing prefill_ms=1200.0 decode_ms=6300.0 decode_steps=63 decode_ms_per_token=100.00 decode_tokens_per_s=10.00
+~~~
+
+含义：
+
+~~~
+字段                     量的是什么
+────────────────────────────────────────────────────────────────
+prefill_ms               写完 prompt KV，并 sample 出第一个新 token
+decode_ms                之后每一次 T=1 的 sample；不含 tokenizer.decode
+decode_steps             实际跑了几次 decode，等于写入个数减 1
+decode_ms_per_token      decode_ms / decode_steps
+decode_tokens_per_s      decode_steps / (decode_ms / 1000)
+~~~
+
+第一个新 token 算在 prefill 里，所以 `max_new=64` 且没有提前 EOS 时，`decode_steps` 是 63。load（`create_model` 到 `create_engine`）由 `py/run_tinyllama_22layer.py` 自己用 `time.perf_counter()` 打印 `timing load_ms=...`。单测默认不设这个变量，因此不会多打这一行。
+
+
+---
+
 ## NVTX 时间线（`./build_all.sh --nvtx` 后才有事件）
 
-默认编译是空操作。打开 `ENABLE_NVTX` 后，只打最外层组件、最外层步骤，以及 Engine
-生产入口 `forward_token_device`（色块名 `forward`）。不拆 `q_linear` / `malloc` / `layer_N`。
+默认编译是空操作。打开 `ENABLE_NVTX` 后，只打最外层组件、最外层步骤，以及 decode
+循环里每一步的 `decode_step`。不在 `ie_forward_token_device` 再打 `forward`：那块跟
+`decode_step` 几乎一样长（差的是 sampler + D2H 一个 id）。不拆 `q_linear` / `malloc` / `layer_N`。
 
 GenerateLoop 路径（fixture，嵌套）：
 
@@ -212,14 +238,17 @@ load_fixture          Loader：读 fixture 目录到 host（不碰 GPU）
 load_weights          步骤：整份权重 H2D
 create_engine         Engine 组件：stream / cublas / KV / FA staging
 generate              步骤：一次 generate_loop_run
-  prefill             步骤：prompt 一次 forward + sample
-    forward           Engine：embed + N 层 + lm_head
-  decode              步骤：后续 T=1 循环
-    forward           每步一次
+  prefill             步骤：prompt 按 FA 上限切段写 KV + 末段 sample
+  decode              步骤：后续 T=1 循环（一条长色块，约等于 decode_ms）
+    decode_step       一步：forward_token_sample（含 embed/N 层/lm_head、采样和 D2H）
 ~~~
 
-HF 切片路径（例如 `test_hf_llama_real_slice_logits`）：`load_fixture` 换成 `load_safetensors`
-（读盘 + HF 映射 + 转置，host）。没有 generate / prefill / decode，create_engine 之后是 `forward`。
+22 层产品脚本 / 切片走 Python `load_weights_from_safetensors_hf_llama` 时，中间不是
+`load_fixture` + `load_weights`，而是一块 `load_hf_llama_stream`：读一张表就 H2D，
+NVTX 不再另打 `load_weights`。`prompt_len=24` 时 `prefill` 里是两段 Engine 单步
+（先 T=16 的 `last_logits`，再 T=8 的 `sample`），时间线上没有嵌套的 `forward` 色块。
+
+HF 切片 logits 单测没有 generate / prefill / decode，create_engine 之后直接进 Engine 单步。
 
 第一次 `cudaMalloc` 的 CUDA context 冷启动会算进 `create_model`。
 Python 写 fixture、`import *.so` 不在这棵树上（nsys 自己的 `dlopen`）。
@@ -235,12 +264,15 @@ Python 写 fixture、`import *.so` 不在这棵树上（nsys 自己的 `dlopen`�
 
 ~~~
 调用方
-  │  create Model + load + create Engine
-  ▼
+  |  create Model + load + create Engine
+  v
 generate_loop_me.generate(engine, prompt, max_new, eos)
-  │
-  ├─ prefill: ie_forward_token_sample(prompt, T=prompt_len, pos=0)
-  └─ decode × (max_new-1): ie_forward_token_sample(T=1, pos=kv_cache_len)
+  |
+  |- prefill（按 FA 上限 16 切段）
+  |    中间段: ie_forward_token_last_logits(T<=16，只写 KV)
+  |    末段:   ie_forward_token_sample(剩下的 T，写出第一个新 token)
+  |    例：prompt_len=24 -> 先 T=16 last_logits，再 T=8 sample
+  |- decode x (max_new-1): ie_forward_token_sample(T=1, pos=kv_cache_len)
        内部：last_logits + sampler_top_k/top_p_device + D2H 1 个 int
 
 Engine 细节（pos_offset、KV、layout）不在本文重复；见 inference_engine_device_api.md。

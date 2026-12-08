@@ -1,6 +1,6 @@
 # HF Llama 权重名映射（safetensors 步骤 3）
 
-C 实现：`src/model/hf_llama_weight_map.cpp`。Loader 入口：`weight_loader_load_safetensors_hf_llama`（Python `weight_loader_me.load_safetensors_hf_llama`）。
+C 实现：`src/model/hf_llama_weight_map.cpp`。Loader 入口：`weight_loader_load_safetensors_hf_llama`（Python `weight_loader_me.load_safetensors_hf_llama`，先读到 host）。22 层产品脚本不走这条 Loader 入口，而是 `transformer_model_me.load_weights_from_safetensors_hf_llama`，内部是流式 `transformer_model_load_hf_llama_safetensors`。
 
 **前提**：目标模型族为 **HF Llama 系**（Pre-LN、GQA、SwiGLU），与 Phase 1/2 layer 链一致。
 

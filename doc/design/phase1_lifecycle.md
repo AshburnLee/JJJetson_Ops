@@ -146,13 +146,13 @@ API 契约（签名、`ForwardCtx`、错误码、KV layout 索引）见 [`../gui
 
 ---
 
-## 6. Phase 2 预留（当前未实现）
+## 6. Phase 2（已落地）
 
 ~~~
 TransformerModel / InferenceEngine   持有多 layer 权重 + KVCache(num_layers>1)
-  └── 可能包装或替代单层 TransformerRunner
+  └── Engine 编排 N 次 transformer_layer；不再用单层 TransformerRunner 当产品 session
 ~~~
 
-当前 Phase 1：`num_layers=1`，Runner 即 session 边界。
+当前 Phase 1：`num_layers=1`，Runner 即 session 边界，仍留给单层单测。
 
-Phase 2 顶层设计见 [`phase2_lifecycle.md`](phase2_lifecycle.md)（`InferenceEngine` + `TransformerModel`）。
+Phase 2 顶层设计见 [`phase2_lifecycle.md`](phase2_lifecycle.md)（`InferenceEngine` + `TransformerModel`）。落地后的性能清单见 **opt-roadmap.mdc**。

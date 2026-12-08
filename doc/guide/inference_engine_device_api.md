@@ -160,7 +160,7 @@ inference_engine_me.forward_token_host(engine, T, 0, token_ids, logits)
 `d_token_ids`、`d_logits` 已在 device 上；`d_hidden_out` 用 Engine BufferPool（create 时按 max_seq 分配），调 `forward_device`。
 GenerateLoop 不直接调本函数，走 `forward_token_sample`（内部再进 `last_logits`，再进这里）。
 
-`ENABLE_NVTX` 打开时，本函数钉一块 `forward`。
+不在本函数打 NVTX `forward`。GenerateLoop 的 `decode_step` 已经盖住 `forward_token_sample`，再钉一块会跟 `decode_step` 几乎同宽。
 
 ### `ie_forward_token_last_logits` — 单步进 GPU，末列留在 device
 
@@ -308,12 +308,13 @@ load_weights_from_fixture(model, fixture_dir)
     Loader: load_fixture -> transformer_model_load_weights
 
 load_weights_from_safetensors_hf_llama(model, path/to/model.safetensors)
-    Loader: load_safetensors_hf_llama -> transformer_model_load_weights
+    实际调用 transformer_model_load_hf_llama_safetensors（流式：一张表读完立刻 H2D）
     同目录需 config.txt，或 HF config.json（切片后 num_hidden_layers 须等于实际层数）
 ~~~
 
-`ENABLE_NVTX` 打开时：Loader 钉 `load_fixture` / `load_safetensors`（host 读盘），Model 钉 `load_weights`（H2D）。两条色块前后相接，中间不应再空白。
-embed / lm_head / final_norm / 各层权重都挂在 Model 上；Engine forward 时按 `layer_idx` 向 Model 要指针。
+`ENABLE_NVTX` 打开时：fixture 路径是 `load_fixture` 接着 `load_weights`，两条色块前后相接。
+22 层 / 切片走 Python 这个 HF 入口时，只有一块 `load_hf_llama_stream`，不再另打 `load_weights`。
+Loader 直读单测仍可能出现 `load_safetensors`。
 
 典型 ownership：`Loader` 输出 host 数据 -> `Model` 拥有 GPU 权重 -> `Engine` 引用 Model + 拥有 KV -> `GenerateLoop` 引用 Engine -> 销毁顺序反过来。
 

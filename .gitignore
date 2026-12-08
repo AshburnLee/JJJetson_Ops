@@ -7,3 +7,4 @@ models/
 .vscode/
 __pycache__/
 .cursor/
+.cridential.log

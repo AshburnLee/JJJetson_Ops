@@ -99,7 +99,7 @@ return decode(new_ids)                         # 只 decode 新 id
 
 - 不写 C++ Tokenizer；不改 `ie_*` / `generate_loop_run` 签名
 - 骨架不做 streaming 逐 token 吐字（整段 decode 即可）
-- Chat template（`<|user|>` 等）可选增强，不是模块 5 收口必须项
+- `generate_text` 不做 chat template。22 层产品脚本 `py/run_tinyllama_22layer.py` 会在 encode 之前 `apply_chat_template`，所以同一句 [介绍你自己] 进 GenerateLoop 时 `prompt_len` 常常是 24，而不是五个汉字。
 
 ---
 
@@ -128,4 +128,4 @@ python py/run_tinyllama_22layer.py
 python py/run_tinyllama_22layer.py --prompt 介绍你自己 --max-new 64
 ~~~
 
-说明：2 层 F32 切片 + greedy 的生成内容可能不可读；本测验收的是**文本链能走通**，不是对话质量。整模质量依赖 roadmap 模块 6 量化。
+说明：2 层 F32 切片 + greedy 的生成内容可能不可读；本测验收的是文本链能走通，不是对话质量。22 层 F16 整模已经落地，质量看产品脚本；模块 6 的 INT4 已跳过。

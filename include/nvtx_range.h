@@ -3,8 +3,11 @@
 // NVTX 范围的 RAII 包装：构造时 push，析构时 pop。
 // 放 include/，Model / Engine / GenerateLoop 都能直接 #include。
 // 约定：最外层组件（create_model / create_engine）、最外层步骤
-// （load_safetensors / load_fixture / load_weights / generate / prefill / decode），
-// 以及 Engine 生产入口 forward_token_device（色块名 forward，谁调都有）。
+// （load_safetensors / load_fixture / load_weights / load_hf_llama_stream /
+// generate / prefill / decode），
+// decode 循环内每一步再打 decode_step（一次 T=1 sample，含 forward + D2H）。
+// 不在 ie_forward_token_device 再打 forward：那块跟 decode_step 几乎一样长。
+// 22 层产品脚本走 load_hf_llama_stream，不再另打 load_weights。
 // 不拆 q_linear / malloc / layer_N。
 // 两端各钉一条瞬时 mark：engine_start（进 C++）/ engine_end（destroy_model 拆完）。
 //
@@ -12,12 +15,13 @@
 //   中间 return / 抛错时容易漏 pop，nsys 时间线会对不齐。
 //   对象活多久，事件就有多长，跟 C++ 作用域绑死。
 //
-// 例（decode 一步，T=1）：
-//   {
-//     NvtxRange r("decode");          // push "decode"
-//     ie_forward_token_sample(...);  // 这段里的 CUDA API / kernel 落在事件内
-//   }                                 // 析构 pop
-//   nsys 时间线上出现名为 decode 的一段 range。
+// 例（decode 整段循环里的一步，T=1）：
+//   NVTX_RANGE("decode");             // 整段 for，一条长色块
+//   for (...) {
+//     NVTX_RANGE("decode_step");      // 这一步 sample，一条短色块
+//     ie_forward_token_sample(...);   // 内部不再另打 forward
+//   }
+//   nsys：decode 里并排多条 decode_step。
 //
 // 默认关闭（空操作）。开启：cmake -DENABLE_NVTX=ON，或 ./build_all.sh --nvtx。
 // nvtx3 是 header-only，不用链 libnvToolsExt。

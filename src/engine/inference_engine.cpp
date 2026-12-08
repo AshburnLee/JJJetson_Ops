@@ -464,10 +464,11 @@ extern "C" int ie_forward_token_device(InferenceEngine *engine, const int *d_tok
         return -1;
     }
 
-    // 钉在 callee：GenerateLoop 的 prefill/decode、测试的 last_logits / forward_token_host
-    // 都进这里。 例：token_ids=[3,17,42]、pos_offset=0 -> 一块 forward，盖住 embed + N 层 +
-    // lm_head。
-    NVTX_RANGE("forward");
+    // 不在这里打 NVTX "forward"。GenerateLoop 的 decode_step 已经盖住
+    // ie_forward_token_sample，而 sample 里几乎全部时间就是本函数。
+    // 再钉一块会在 nsys 上叠出几乎同宽的两条：decode_step 291.0 ms，本函数 290.6 ms，
+    // 差的 0.4 ms 是 sampler + D2H 一个 id。prefill 由外层 "prefill" 覆盖。
+    // 例：token_ids=[3,17,42]、pos_offset=0 -> embed + N 层 + lm_head，没有单独色块。
 
     cudaStream_t stream = engine->stream;
     int *d_pos = ie_d_pos_get(engine, num_tokens, pos_offset, stream);

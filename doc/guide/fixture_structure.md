@@ -180,9 +180,9 @@ load_safetensors(weights.safetensors)   # 须与基准逐 tensor 一致
 | `load_fixture` | **目录** | manifest + 多个 `.f32` | 目录内 `config.txt`（必填） |
 | `load_safetensors` | **单个 `.safetensors` 文件** | 文件内 JSON header + blob | 同目录可选 `config.txt` |
 
-safetensors 步骤 1 只读 F32 blob，tensor 名仍是文件内 JSON key；HF 名映射是后续 roadmap 步骤。fixture 目录格式与 safetensors **无关**，是开发/单测用的明文 layout。
+`load_safetensors` 仍按文件内 JSON key 原样读出；HF 名映射走 `load_safetensors_hf_llama`。blob 可以是 F32 / F16 / BF16（BF16 转成 F16，见 `phase2_lifecycle.md` §6.1）。fixture 目录格式与 safetensors 无关，是开发/单测用的明文 layout。
 
-**safetensors 定位**：safetensors 是真实模型权重的目标格式；当前完成了可读 safetensors + 可验证（步骤 1/2，主要在单测）。真实推理场景需从 HF safetensors + config 加载实际权重（步骤 3/4 完成后接 Model H2D；见 `weight_loader.h` 中 `load_safetensors` 注释）。
+**safetensors 定位**：safetensors 是真实模型权重的目标格式。步骤 1-4 都已勾完。2 层切片仍可用 Loader 读完再 `load_weights`；22 层 F16 整模走流式 `transformer_model_load_hf_llama_safetensors`，避免整文件留在 host。
 
 ---
 

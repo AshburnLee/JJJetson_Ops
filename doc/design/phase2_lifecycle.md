@@ -1,13 +1,13 @@
-# Phase 2 顶层设计 — 实体模块（草案）
+# Phase 2 顶层设计 — 实体模块
 
-Phase 2 交付的是 单 request 完整生成链（embed → N×Pre-LN block → final norm → lm_head → 采样），对外暴露的是 InferenceEngine（session）与 TransformerModel（权重）。
+Phase 2 交付的是 单 request 完整生成链（embed -> N×Pre-LN block -> final norm -> lm_head -> 采样），对外暴露的是 InferenceEngine（session）与 TransformerModel（权重）。
 
-**状态**：设计图纸（未实现）。Phase 1 对照：[`phase1_lifecycle.md`](phase1_lifecycle.md)（同目录）。
+**状态**：已实现并落地（模块 1-4 骨架 + Tokenizer + 22 层 F16 整模）。Phase 1 对照：[`phase1_lifecycle.md`](phase1_lifecycle.md)（同目录）。勾选以 **roadmap-phase2.mdc** 为准。落地之后的下一刀是 **opt-roadmap.mdc** 的 E1（F16w Linear 换 GEMM），不是 Phase 3 合批。
 
-**组织原则**：Phase 2 按 **实体模块** 划分（Loader | Model | Engine | Sampler）；lifecycle 切面（资源、时序、forward、API）作为 **各模块内实现细节**，不再作为顶层 checklist 维度。落地另两块：**Tokenizer**（引擎外，文本 <-> id）与 **量化显存**（权重 FP16 / INT4，整模进 Orin）。清单与勾选见 **roadmap-phase2.mdc** 模块 5 / 6。
+**组织原则**：Phase 2 按 **实体模块** 划分（Loader | Model | Engine | Sampler）；lifecycle 切面（资源、时序、forward、API）作为 **各模块内实现细节**，不再作为顶层 checklist 维度。落地另两块：**Tokenizer**（引擎外，文本 <-> id）与 **量化显存**（权重 FP16 已进 Orin；INT4 仅当 F16 仍放不下才做，当前已跳过）。清单与勾选见 **roadmap-phase2.mdc** 模块 5 / 6。
 
 **目标**：单 request **加载权重 -> prefill -> decode -> 采样出 token**；多 layer。落地还要文本进出、整模不超 ~4GB。
-Engine **下一目标**（落地后）：多请求合批，见 **roadmap-phase3.mdc** / 待写 `phase3_batching.md`。
+Engine **再下一阶段**（热路径明显变快之后）：多请求合批，见 **roadmap-phase3.mdc** / 待写 `phase3_batching.md`。
 
 ---
 
@@ -86,18 +86,17 @@ API         weight_loader_load_fixture / weight_loader_load_safetensors /
 **骨架（已实现）**
 - [x] `ModelConfig` POD + `model_config_validate`
 - [x] `HostTensor` / `WeightLoadResult` + `find` / `destroy`
-- [x] load API 声明 + 桩实现（返回 -1）；Python `weight_loader_me`
+- [x] load API 声明 + Python `weight_loader_me`（fixture / safetensors / HF 名映射均已接上，不再是返回 -1 的桩）
 
 **实现细节**
 - [x] fixture 路径（`config.txt` + `manifest.txt` + `.f32`）；格式说明见 [`doc/guide/fixture_structure.md`](../guide/fixture_structure.md)
-- [ ] **safetensors**（分步；见 roadmap 模块 1）
-  - **定位**：safetensors 是真实模型权重的目标格式；当前完成了可读 safetensors + 可验证（步骤 1/2）。真实推理场景需从 HF safetensors + config 加载实际权重（步骤 3/4）。Orin 显存不够全量 TinyLlama F32，用 1~2 layer 切片
+- [x] **safetensors**（分步；见 roadmap 模块 1）
+  - **定位**：safetensors 是真实模型权重的目标格式。步骤 1-4 都已勾完：可读、可 roundtrip、HF 名映射、2 层切片 logits 对齐。22 层 F16 整模走流式 `transformer_model_load_hf_llama_safetensors`，不再把整文件留在 host。Orin 显存不够全量 TinyLlama F32，数值回归仍用 1~2 layer F32 切片。
   - [x] 1 — Loader 只读格式（解析 `.safetensors` -> `HostTensor`；`safetensors_reader.cpp`；F32 / F16 / BF16->F16，见 §6.1）
   - [x] 2 — fixture roundtrip（fixture 导出 `.safetensors` + `test_fixture_safetensors_roundtrip`）
   - [x] 3 — HF 名映射（`hf_llama_weight_map.cpp` + `load_safetensors_hf_llama`；见 [`doc/guide/hf_llama_weight_map.md`](../guide/hf_llama_weight_map.md)）
-  - [ ] 4 — 真模型验证（TinyLlama / 1~2 layer 切片）
-        路径（切片 load + Engine 短 prefill smoke）已完成，不能凭此勾项。
-        步骤 4 已过。dump / 对比命令见 [`doc/guide/hf_llama_weight_map.md`](../guide/hf_llama_weight_map.md)。排查见 [`doc/debug-e2e.md`](../debug-e2e.md)。
+  - [x] 4 — 真模型验证（TinyLlama / 1~2 layer 切片）
+        dump / 对比命令见 [`doc/guide/hf_llama_weight_map.md`](../guide/hf_llama_weight_map.md)。排查见 [`doc/debug-e2e.md`](../debug-e2e.md)。
         ~~~
         同一份切片 model.safetensors（21 个 tensor，F32）
         |
@@ -328,9 +327,9 @@ cuda 算子保持 dumb、好单测：给指针就能跑，不依赖 `Transformer
 - [x] `ModelConfig` POD + 校验（`model_config.h`）
 - [x] `transformer_model_create` / `destroy`（骨架：GPU 权重容器 + RopeCosSinCache）
 - [x] `TransformerLayerWeights[N]` / `d_embed` / `d_lm_head` / `d_w_final_norm` 分配；tied 可选
-- [x] Loader host 权重 H2D 拷贝（`transformer_model_load_weights`；内部名 `layer{i}.w_*` / `embed` / `final_norm`）
-  - fixture：`load_weights_from_fixture`
-  - HF Llama safetensors：`load_weights_from_safetensors_hf_llama`（步骤 4）
+- [x] Loader host 权重 H2D 拷贝（内部名 `layer{i}.w_*` / `embed` / `final_norm`）
+  - fixture：`load_weights_from_fixture` -> `weight_loader_load_fixture` -> `transformer_model_load_weights`
+  - HF Llama safetensors（Python 同名入口）：`load_weights_from_safetensors_hf_llama` 实际走流式 `transformer_model_load_hf_llama_safetensors`，一张表读完立刻 H2D，不再先拼完整 `WeightLoadResult`
 - [x] embed / lm_head device 算子（或 gather GEMM）+ `forward_host` 单测
 - [x] final norm device（`rms_norm_forward_device` 薄封装）+ `forward_host` 单测
 - [x] 2-layer fixture 权重 layout 单测（`tests/test_transformer_model_two_layer_fixture.py`）
@@ -464,7 +463,7 @@ create_engine 一次（按 cfg.max_seq_len / vocab / hidden）
 尺寸核对（TinyLlama 2 层切片，max_seq=256）：logits 约 32MB，hidden 约 2MB。Orin 全局显存约 3.8GB，create 时一次分完可接受。
 
 - [x] GenerateLoop：仅循环 + stop；每步调 `ie_forward_token_sample`
-- [ ] Sampler：TODO(perf-topk) / TODO(perf-topp)
+- [ ] Sampler 并行：TODO(perf-topk) / TODO(perf-topp)（greedy / top-k / top-p **功能**已勾；单线程 kernel 是性能债，见 **opt-roadmap.mdc** B 节）
 
 代码：`ie_forward_token_sample`（内部 `last_logits`）；pool 在 `ie_create`。
 
@@ -580,8 +579,9 @@ F32 入口签名不动（测试 + 2 层切片）。F16 权重另开 `*_f16w`。l
 ~~~
 算子            权重      写回/输出     做法
 ----------------------------------------------------------------
-Linear          F16       F32 / F32     device kernel：W 读 half，乘加 用 F32
-                                        layout 与 F32 Sgemm 相同（不转激活、不开 W 的 F32 工作区）
+Linear          F16       F32 / F32     当前走 `linear_f16w_kernel`（naive MAC）。
+                                        layout 与 F32 Sgemm 相同（不转激活、不开 W 的 F32 工作区）。
+                                        E1 只换实现为 `cublasGemmEx`，入口签名不动。
 embed           F16       写出 F32      gather 一行 half，__half2float 写入 hidden
 lm_head tied    F16 embed F32 / F32     同 Linear（OP_T：embed 行 · hidden）
 lm_head untied  F16       F32 / F32     同算术，W 按 row-major [hidden, vocab] 取
@@ -602,11 +602,11 @@ Phase 1 Runner 永远传 `WEIGHT_DTYPE_F32`。
 ## 7. 并行分支（不改四模块对象模型）
 
 - **MoE FFN**：替换 Model 内 layer FFN 路径
-- **热路径性能**：BufferPool、CUDA Graph、profiling（见 opt-roadmap）
-- **落地模块 6**：量化显存（上节）；模块 5 Tokenizer 已收口
-- **Phase 3（Engine 下一目标）**：多请求合批 / continuous batching、Paged KV、可选 Radix；
+- **热路径性能**：当前主推，见 **opt-roadmap.mdc**（E1 F16w GEMM 为下一刀）
+- **落地模块 6**：量化显存（上节）；模块 5 Tokenizer 已收口；INT4 已跳过
+- **Phase 3（热路径一波之后）**：多请求合批 / continuous batching、Paged KV、可选 Radix；
   细则与 checklist 见 **roadmap-phase3.mdc**（`phase3_batching.md` 待写）。
-  **不是**「开多个 Engine」；那是临时硬扛，业界路径是一套调度合批。
+  **不是**[开多个 Engine]；那是临时硬扛，业界路径是一套调度合批。
 
 ---
 
@@ -618,8 +618,9 @@ Phase 1 Runner 永远传 `WEIGHT_DTYPE_F32`。
 4. **Sampler / GenerateLoop** — 闭合 token 环
 5. **WeightLoader** — safetensors（1 只读格式 -> 2 fixture roundtrip -> 3 HF 名映射 -> 4 真模型验证）
 6. **落地模块 5**：Tokenizer（文本进出；已收口）
-7. **落地模块 6**：显存账 / 探针 -> FP16 整模 -> 必要时更深量化
-8. **Phase 3**：多请求合批（Engine 下一主目标；落地后）
-9. **并行**：MoE、Graph
+7. **落地模块 6**：显存账 / 探针 -> FP16 整模（已收口；INT4 已跳过）
+8. **热路径**：opt-roadmap E0 已勾；下一刀 E1 F16w Linear GEMM
+9. **Phase 3**：多请求合批（E 节有明显加速之后）
+10. **并行**：MoE、Graph
 
 **API 契约**：[`../guide/inference_engine_device_api.md`](../guide/inference_engine_device_api.md)；文本入口 [`../guide/tokenizer_api.md`](../guide/tokenizer_api.md)；显存账 [`../guide/orin_vram_budget.md`](../guide/orin_vram_budget.md)。

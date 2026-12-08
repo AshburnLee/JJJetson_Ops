@@ -127,8 +127,8 @@ PYBIND11_MODULE(transformer_model_me, m) {
         },
         py::arg("model_handle"), py::arg("fixture_path"));
 
-    // load_safetensors_hf_llama（改名 + 2D 转置 + 读 config）再 H2D；与 fixture 入口共用
-    // transformer_model_load_weights。path 是 .safetensors 文件，不是目录。
+    // 流式 HF load：读一张表就改名、转置、H2D，不先拼完整 WeightLoadResult。
+    // path 是 .safetensors 文件，不是目录。22 层必须走这条，否则 host 峰值会把 Orin 杀掉。
     m.def(
         "load_weights_from_safetensors_hf_llama",
         [](uintptr_t model_handle, const std::string &safetensors_path) {
@@ -138,8 +138,7 @@ PYBIND11_MODULE(transformer_model_me, m) {
             }
         },
         py::arg("model_handle"), py::arg("safetensors_path"),
-        "Test wrapper: host I/O around load_safetensors_hf_llama then "
-        "transformer_model_load_weights");
+        "Stream HF Llama safetensors onto the model (one tensor at a time).");
 
     auto read_device_weights = [](const float *d_ptr, const std::vector<ssize_t> &shape,
                                   WeightDtype dtype) {
