@@ -3,7 +3,6 @@
 #include <cmath>
 #include <stdio.h>
 #include <unordered_map>
-#include <vector>
 
 #include "cublas_utils.cuh"
 #include "cuda_utils.h"
@@ -88,6 +87,9 @@ struct TransformerRunner {
     // 保存的是Device的指针，避免了 每 次forward 前的 cudaMalloc
     std::unordered_map<int, TransformerLayerLinearDeviceBuffers *> buffers_by_tokens;
     std::unordered_map<int, int *> d_pos_by_tokens;
+    // pinned host staging，长度 max_seq_len。d_pos 的 H2D 必须从还活着的 host 出发，
+    // 不能用函数栈上的 vector：cudaMemcpyAsync 返回时拷贝可能还没结束。
+    int *h_pos = nullptr;
 };
 
 static size_t transformer_col_major_bytes(int features, int num_tokens) {
@@ -480,6 +482,8 @@ transformer_runner_create(int hidden_size, int intermediate_size, int num_q_head
     CUDA_CHECK(cudaMemcpy(runner->d_w_post_attention_layernorm, w_post_attention_layernorm_host,
                           w_norm_bytes, cudaMemcpyHostToDevice));
 
+    CUDA_CHECK(cudaMallocHost(&runner->h_pos, static_cast<size_t>(max_seq_len) * sizeof(int)));
+
     return runner;
 }
 
@@ -498,6 +502,10 @@ extern "C" void transformer_runner_destroy(TransformerRunner *runner) {
         cudaFree(entry.second);
     }
     runner->d_pos_by_tokens.clear();
+    if (runner->h_pos != nullptr) {
+        CUDA_CHECK(cudaFreeHost(runner->h_pos));
+        runner->h_pos = nullptr;
+    }
 
     if (runner->rope_cache != nullptr) {
         rope_cossin_cache_destroy(runner->rope_cache);
@@ -552,12 +560,17 @@ transformer_runner_buffers_get(TransformerRunner *runner, int num_tokens) {
 
 // 测试路径辅助：为当前 step 准备 device 侧 d_pos。
 // - 按 num_tokens 复用已 cudaMalloc 的 buffer (见 d_pos_by_tokens)
-// - 每步将 pos[t] 写为 pos_offset + t，再 H2D 到 d_pos
+// - 每步将 pos[t] 写为 pos_offset + t，再从 session 级 pinned h_pos H2D 到 d_pos
 //   prefill:  pos_offset=0        -> [0, 1, ..., T-1]
 //   decode:   pos_offset=cache_len -> [cache_len] (num_tokens=1)
 // 生产路径 forward_device 由调用方直接提供 ctx->d_pos，不经过此函数。
 static int *transformer_runner_d_pos_get(TransformerRunner *runner, int num_tokens, int pos_offset,
                                          cudaStream_t stream) {
+    if (num_tokens <= 0 || num_tokens > runner->max_seq_len || runner->h_pos == nullptr) {
+        std::fprintf(stderr, "transformer_runner_d_pos_get: invalid num_tokens=%d\n", num_tokens);
+        return nullptr;
+    }
+
     // 按 num_tokens 缓存 d_pos buffer；每步根据 pos_offset 刷新 pos[t]=offset+t
     int *d_pos = nullptr;
     const auto it = runner->d_pos_by_tokens.find(num_tokens);
@@ -568,12 +581,11 @@ static int *transformer_runner_d_pos_get(TransformerRunner *runner, int num_toke
         runner->d_pos_by_tokens[num_tokens] = d_pos;
     }
 
-    std::vector<int> pos_host(static_cast<size_t>(num_tokens));
+    int *h_pos = runner->h_pos;
     for (int t = 0; t < num_tokens; ++t) {
-        pos_host[static_cast<size_t>(t)] = pos_offset + t;
+        h_pos[t] = pos_offset + t;
     }
-    CUDA_CHECK(cudaMemcpyAsync(d_pos, pos_host.data(),
-                               static_cast<size_t>(num_tokens) * sizeof(int),
+    CUDA_CHECK(cudaMemcpyAsync(d_pos, h_pos, static_cast<size_t>(num_tokens) * sizeof(int),
                                cudaMemcpyHostToDevice, stream));
     return d_pos;
 }
@@ -628,6 +640,9 @@ extern "C" int transformer_runner_test(TransformerRunner *runner, const float *h
         transformer_runner_buffers_get(runner, num_tokens);
     cudaStream_t stream = runner->stream;
     int *d_pos = transformer_runner_d_pos_get(runner, num_tokens, pos_offset, stream);
+    if (d_pos == nullptr) {
+        return -1;
+    }
     const size_t hidden_bytes = transformer_col_major_bytes(runner->hidden_size, num_tokens);
     // H2D
     CUDA_CHECK(cudaMemcpyAsync(buffers->d_hidden, hidden_in_host, hidden_bytes,

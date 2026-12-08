@@ -3,7 +3,6 @@
 #include <cstdio>
 #include <stdio.h>
 #include <unordered_map>
-#include <vector>
 
 #include "cublas_utils.cuh"
 #include "cuda_utils.h"
@@ -32,6 +31,9 @@ struct InferenceEngineBufferPool {
 
     std::unordered_map<int, TransformerLayerLinearDeviceBuffers *> layer_buffers_by_tokens;
     std::unordered_map<int, int *> d_pos_by_tokens;
+    // pinned host staging，长度 max_seq_len。d_pos 的 H2D 必须从还活着的 host 出发，
+    // 不能用函数栈上的 vector：cudaMemcpyAsync 返回时拷贝可能还没结束。
+    int *h_pos = nullptr;
 };
 
 struct InferenceEngineSessionState {
@@ -64,6 +66,10 @@ static void ie_buffer_pool_destroy(InferenceEngineBufferPool *pool) {
         CUDA_CHECK(cudaFree(entry.second));
     }
     pool->d_pos_by_tokens.clear();
+    if (pool->h_pos != nullptr) {
+        CUDA_CHECK(cudaFreeHost(pool->h_pos));
+        pool->h_pos = nullptr;
+    }
     if (pool->d_k_fa_fp16 != nullptr) {
         CUDA_CHECK(cudaFree(pool->d_k_fa_fp16));
         pool->d_k_fa_fp16 = nullptr;
@@ -107,6 +113,11 @@ ie_layer_buffers_get(InferenceEngine *engine, int num_tokens, int hidden_size, i
 
 static int *ie_d_pos_get(InferenceEngine *engine, int num_tokens, int pos_offset,
                          cudaStream_t stream) {
+    if (num_tokens <= 0 || num_tokens > engine->pool.max_seq_len || engine->pool.h_pos == nullptr) {
+        std::fprintf(stderr, "ie_d_pos_get: invalid num_tokens=%d\n", num_tokens);
+        return nullptr;
+    }
+
     int *d_pos = nullptr;
     const auto it = engine->pool.d_pos_by_tokens.find(num_tokens);
     if (it != engine->pool.d_pos_by_tokens.end()) {
@@ -116,12 +127,11 @@ static int *ie_d_pos_get(InferenceEngine *engine, int num_tokens, int pos_offset
         engine->pool.d_pos_by_tokens[num_tokens] = d_pos;
     }
 
-    std::vector<int> pos_host(static_cast<size_t>(num_tokens));
+    int *h_pos = engine->pool.h_pos;
     for (int t = 0; t < num_tokens; ++t) {
-        pos_host[static_cast<size_t>(t)] = pos_offset + t;
+        h_pos[t] = pos_offset + t;
     }
-    CUDA_CHECK(cudaMemcpyAsync(d_pos, pos_host.data(),
-                               static_cast<size_t>(num_tokens) * sizeof(int),
+    CUDA_CHECK(cudaMemcpyAsync(d_pos, h_pos, static_cast<size_t>(num_tokens) * sizeof(int),
                                cudaMemcpyHostToDevice, stream));
     return d_pos;
 }
@@ -189,6 +199,8 @@ extern "C" InferenceEngine *ie_create(TransformerModel *model, void *stream_in) 
     engine->pool.vocab_size = cfg->vocab_size;
     engine->pool.hidden_size = cfg->hidden_size;
     engine->pool.last_num_tokens = 0;
+    CUDA_CHECK(
+        cudaMallocHost(&engine->pool.h_pos, static_cast<size_t>(cfg->max_seq_len) * sizeof(int)));
 
     // step 5：FA fp16 staging（全 layer 共用，尺寸按 max_seq）
     const size_t fa_fp16_bytes = static_cast<size_t>(cfg->head_dim) * cfg->max_seq_len *

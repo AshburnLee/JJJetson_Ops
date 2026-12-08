@@ -8,3 +8,5 @@ models/
 __pycache__/
 .cursor/
 .cridential.log
+TODO-opt-roadmap.md
+TODO.md
