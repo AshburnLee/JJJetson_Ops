@@ -119,6 +119,52 @@ infer_after_destroy        1934.21      1667.71
 
 第 2 趟 `infer_before_create` free 为 1754.27 MiB，仍然 load 成功，所以 1800 MiB 不是硬门槛。开着 GNOME、free 大约 1.0～1.1GB 时仍会被内核 `Killed`。同一 case 的 nsys 里，prefill 和 decode 中 launch 次数最多、累计 GPU 时间最长的都是 `linear_f16w_kernel`（`linear_forward_device_f16w` 的 naive MAC）。这就是 E1 要换掉的那条。
 
+# 22 llama 层产品脚本墙钟（E1）
+
+E1：`linear_forward_device_f16w` 改走 `cublasGemmEx`（本步 x 转 F16，F16×F16 累加 F32）。F32 Linear、embed、lm_head 没动。命令、prompt、max_new 与 E0 相同。
+
+环境（2026-12-09，同一条命令；趟 1 开着 nsys，趟 2、3 是裸跑）：
+
+~~~
+机器 / boot / nvpmodel / 编译 / 权重 / prompt    同 E0
+decode_steps                                      63
+greedy 输出                                       与 E0 同一段英文（new_ids 相同）
+~~~
+
+墙钟（单位：load/prefill/decode 为毫秒）：
+
+~~~
+趟      load_ms   prefill_ms   decode_ms   ms/token   tokens/s   备注
+1       13378.8       605.7      4046.0      64.22      15.57    nsys 开着
+2        9747.9       421.6      3563.9      56.57      17.68    裸跑
+3        9403.3       408.9      3542.9      56.24      17.78    裸跑
+均值
+(2+3)    9575.6       415.3      3553.4      56.41      17.73    KPI 只用裸跑
+~~~
+
+对照 E0 均值（KPI 只用 ms/token 和 tokens/s）：
+
+~~~
+                    E0 均值      E1 裸跑均值    倍数
+ms/token             288.01          56.41     5.11x
+tokens/s               3.47          17.73     5.11x
+prefill_ms            6133.1         415.3    14.77x
+load_ms              14254.2        9575.6     不当验收
+~~~
+
+数倍达标，不到一个数量级。prefill 也快，因为同一条 Linear。load 仍然波动，不当成功标准。趟 1 比裸跑慢，是 nsys 开销，不进 KPI 均值。
+
+趟 2 显存：
+
+~~~
+打点                    free MiB    used≈ MiB
+infer_before_create        2185.92      1416.00
+infer_after_load            351.57      3250.35
+infer_after_ie_create       233.27      3368.66
+infer_after_generate        197.63      3404.29
+infer_after_destroy        1902.70      1699.23
+~~~
+
 # Perf 记录
 
 平台 Jetson Orin Nano，SM 频率 305.99 Mhz，确保 Release 编译

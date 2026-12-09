@@ -579,9 +579,11 @@ F32 入口签名不动（测试 + 2 层切片）。F16 权重另开 `*_f16w`。l
 ~~~
 算子            权重      写回/输出     做法
 ----------------------------------------------------------------
-Linear          F16       F32 / F32     当前走 `linear_f16w_kernel`（naive MAC）。
-                                        layout 与 F32 Sgemm 相同（不转激活、不开 W 的 F32 工作区）。
-                                        E1 只换实现为 `cublasGemmEx`，入口签名不动。
+Linear          F16       F32 / F32     走 `cublasGemmEx`（A/B 同为 F16，C/累加 F32）。
+                                        layout 与 F32 Sgemm 相同。cuBLAS 不接受 F16×F32，
+                                        所以只把本步 x 拷进一块 grow-only F16 staging；
+                                        engine hidden 仍是 F32，不开 W 的 F32 工作区。
+                                        入口签名不动。lm_head 仍是 naive kernel，不在这一刀。
 embed           F16       写出 F32      gather 一行 half，__half2float 写入 hidden
 lm_head tied    F16 embed F32 / F32     同 Linear（OP_T：embed 行 · hidden）
 lm_head untied  F16       F32 / F32     同算术，W 按 row-major [hidden, vocab] 取

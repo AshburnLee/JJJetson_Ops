@@ -11,7 +11,7 @@ void linear_forward_device(void *stream, void *cublas_handle, const float *input
 // 例：in=2 out=2，W=[[1,2],[3,4]]，x=[1,1] -> y=[3,7]。
 
 // F16 权重 + F32 激活。weight 是 IEEE half，layout 同上；input/output 仍 F32。
-// 同一例子：W 存 half，y 仍是 [3,7]。cublas_handle 预留（当前走 device kernel）。
+// 同一例子：W 存 half，y 仍是 [3,7]。走 cublasGemmEx（本步 x 转 F16 再乘，y 仍 F32）。
 void linear_forward_device_f16w(void *stream, void *cublas_handle, const float *input,
                                 const void *weight, float *output, int in_features,
                                 int out_features, int num_tokens);

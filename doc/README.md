@@ -53,4 +53,4 @@ API 契约、算子 device API、集成数据流、walkthrough 示例。
 
 | 文件 | 内容 |
 |------|------|
-| [baseline-perf.md](reference/baseline-perf.md) | Orin 性能：22 层 E0 墙钟 + kernel 优化点 |
+| [baseline-perf.md](reference/baseline-perf.md) | Orin 性能：22 层 E0/E1 墙钟 + kernel 优化点 |

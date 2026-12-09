@@ -76,7 +76,9 @@ def test_linear_f16w():
     linear_me.forward_host_f16w(
         hidden_np, weight_f16, output_np, in_features, num_tokens, out_features
     )
-    torch_np = torch_linear_ref(hidden_np, weight_f16.astype(np.float32))
+    # GemmEx 是 F16×F16 累加 F32：ref 把 x 也 round 成 half，再当 F32 乘 F16 权重。
+    x_f16 = np.asfortranarray(hidden_np.astype(np.float16).astype(np.float32))
+    torch_np = torch_linear_ref(x_f16, weight_f16.astype(np.float32))
     ok = utils.compare_np_torch(output_np, torch.from_numpy(torch_np), atol=1e-3, rtol=1e-3)
     assert ok, "linear_f16w output differs from half-dequant reference"
     print("Passed test_linear_f16w")
