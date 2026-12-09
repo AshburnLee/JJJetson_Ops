@@ -120,7 +120,7 @@ infer_after_destroy        1934.21      1667.71      3601.93
 
 跑之前看一眼 `infer_before_create` 的 free。本机在无桌面时大约 1750～1900 MiB
 都能 load；开着 GNOME、只剩大约 1.0～1.1GB 时会被内核 `Killed`。脚本不再按
-1800 MiB 硬退出。三趟墙钟和均值见 `doc/reference/baseline-perf.md`。
+1800 MiB 硬退出。三趟墙钟和均值见 `perf-infer.md`。
 若经常 OOM，把开机目标改成字符多用户再重启。
 
 ~~~sh

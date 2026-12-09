@@ -118,7 +118,7 @@ cd JJJetson_Ops
 ./run_tests.sh --suite test_text_generate_e2e.py --case test_text_generate_e2e_tinyllama_slice
 ~~~
 
-22 层 F16 整模、文本进文本出的产品脚本是 `py/run_tinyllama_22layer.py`。它只走生产入口：`generate_loop_me.generate`。logits 留在 GPU 上采样，回 host 的只有 token id。默认用户句子是：介绍你自己。
+22 层 F16 整模、文本进文本出的产品脚本是 `py/run_tinyllama_22layer.py`。它走 `generate_loop_me.generate_timed`，打完文本再打三类指标表。logits 留在 GPU 上采样，回 host 的只有 token id。默认用户句子是：介绍你自己。单测和 `generate_text` 仍用 `generate()`。
 
 长 prompt 的切块在 GenerateLoop 里完成。22 层文本进文本出就跑这个脚本。
 

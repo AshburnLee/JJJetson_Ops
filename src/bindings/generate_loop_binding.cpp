@@ -106,4 +106,66 @@ PYBIND11_MODULE(generate_loop_me, m) {
         py::arg("engine_handle"), py::arg("prompt_token_ids"), py::arg("max_new_tokens"),
         py::arg("eos_token_id") = -1, py::arg("top_k") = 1, py::arg("seed") = 0,
         py::arg("temperature") = 1.0f, py::arg("top_p") = 1.0f);
+
+    m.def(
+        "generate_timed",
+        [](uintptr_t engine_handle,
+           py::array_t<int, py::array::c_style | py::array::forcecast> prompt_token_ids,
+           int max_new_tokens, int eos_token_id, int top_k, uint64_t seed, float temperature,
+           float top_p) -> py::tuple {
+            auto buf = prompt_token_ids.request();
+            if (buf.ndim != 1 || buf.shape[0] <= 0) {
+                throw std::runtime_error("prompt_token_ids must be non-empty 1-D");
+            }
+            if (max_new_tokens <= 0) {
+                py::dict timing;
+                timing["prefill_ms"] = 0.0;
+                timing["decode_ms"] = 0.0;
+                timing["decode_steps"] = 0;
+                timing["prompt_len"] = static_cast<int>(buf.shape[0]);
+                timing["itl_ms"] = py::list();
+                return py::make_tuple(py::list(), timing);
+            }
+            if (top_k <= 0) {
+                throw std::runtime_error("top_k must be positive");
+            }
+            if (temperature <= 0.f) {
+                throw std::runtime_error("temperature must be positive");
+            }
+            if (top_p <= 0.f || top_p > 1.f) {
+                throw std::runtime_error("top_p must be in (0, 1]");
+            }
+            InferenceEngine *engine = reinterpret_cast<InferenceEngine *>(engine_handle);
+            const int prompt_len = static_cast<int>(buf.shape[0]);
+            std::vector<int> out(static_cast<size_t>(max_new_tokens));
+            const int itl_cap = max_new_tokens > 1 ? max_new_tokens - 1 : 0;
+            std::vector<double> itl(static_cast<size_t>(itl_cap), 0.0);
+            GenerateTiming timing{};
+            timing.itl_ms = itl_cap > 0 ? itl.data() : nullptr;
+            timing.itl_capacity = itl_cap;
+            const int n = generate_loop_run_timed(
+                engine, static_cast<const int *>(buf.ptr), prompt_len, max_new_tokens, eos_token_id,
+                top_k, temperature, top_p, seed, out.data(), max_new_tokens, &timing);
+            if (n < 0) {
+                throw std::runtime_error("generate_loop_run_timed failed");
+            }
+            py::list result;
+            for (int i = 0; i < n; ++i) {
+                result.append(out[static_cast<size_t>(i)]);
+            }
+            py::list itl_list;
+            for (int i = 0; i < timing.itl_count; ++i) {
+                itl_list.append(itl[static_cast<size_t>(i)]);
+            }
+            py::dict raw;
+            raw["prefill_ms"] = timing.prefill_ms;
+            raw["decode_ms"] = timing.decode_ms;
+            raw["decode_steps"] = timing.decode_steps;
+            raw["prompt_len"] = timing.prompt_len;
+            raw["itl_ms"] = itl_list;
+            return py::make_tuple(result, raw);
+        },
+        py::arg("engine_handle"), py::arg("prompt_token_ids"), py::arg("max_new_tokens"),
+        py::arg("eos_token_id") = -1, py::arg("top_k") = 1, py::arg("seed") = 0,
+        py::arg("temperature") = 1.0f, py::arg("top_p") = 1.0f);
 }

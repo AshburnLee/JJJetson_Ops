@@ -1,7 +1,7 @@
 """用 22 层 TinyLlama F16 整模跑一次文本推理。
 
 这是生产入口。Tokenizer、Model、Engine 准备好之后，只调用
-generate_loop_me.generate。采样在 GPU 上完成，回 host 的只有新 token id。
+generate_loop_me.generate_timed。采样在 GPU 上完成，回 host 的只有新 token id。
 不要在这里调用 inference_engine_me.forward_token_host。那条路会把整张
 logits 拷回 host，只留给需要看整表的单测。
 
@@ -13,9 +13,8 @@ GenerateLoop 会在 C++ 里按 FA 上限切 prefill：先写 KV 的 [0, 16)，�
 
     python py/run_tinyllama_22layer.py
 
-跑完会打两行 timing。第一行是 Python 量的 load（create_model 到 create_engine）。
-第二行是 C++ GenerateLoop 量的 prefill / decode。decode 的每步毫秒和 tokens/s
-只统计 generate 循环里 T=1 的那些步，第一个新 token 算在 prefill 里。
+跑完在 completion= 之后打三类表：延迟、吞吐、资源。load 墙钟进资源块。
+prefill / decode 和逐步 ITL 由 generate_timed 提供原料，infer_metrics 算字段。
 """
 
 from __future__ import annotations
@@ -29,6 +28,7 @@ import time
 
 import generate_loop_me
 import hf_tokenizer
+import infer_metrics
 import inference_engine_me
 import numpy as np
 import transformer_model_me
@@ -91,6 +91,13 @@ def _format_chat_prompt(tokenizer, user_text: str) -> str:
     return apply(messages, tokenize=False, add_generation_prompt=True)
 
 
+def _vram_mib() -> tuple[float, float]:
+    free_b, total_b = vram_probe_me.query()
+    used_mib = (total_b - free_b) / (1024.0 * 1024.0)
+    free_mib = free_b / (1024.0 * 1024.0)
+    return used_mib, free_mib
+
+
 def run_once(
     *,
     prompt: str,
@@ -98,6 +105,7 @@ def run_once(
     max_seq_len: int,
     top_k: int,
     seed: int,
+    repeats: int = 1,
 ) -> str:
     model_dir = _model_dir()
     st_src = os.path.join(model_dir, "model.safetensors")
@@ -133,39 +141,67 @@ def run_once(
         st_link = os.path.join(tmp.name, "model.safetensors")
         os.symlink(st_src, st_link)
 
-        print(f"prompt={prompt!r}")
-        print(f"chat_prompt={chat_prompt!r}")
-        print(f"prompt_len={len(prompt_ids)} max_new={max_new_tokens} max_seq={max_seq_len}")
+        print(f"prompt={prompt!r}", flush=True)
+        print(f"chat_prompt={chat_prompt!r}", flush=True)
+        print(
+            f"prompt_len={len(prompt_ids)} max_new={max_new_tokens} max_seq={max_seq_len}",
+            flush=True,
+        )
         vram_probe_me.print_mem("infer_before_create")
 
         # load 墙钟：从建 Model 到 Engine create 返回。Tokenizer / encode 不算进去，
-        # 因为那是 CPU 词表，不是 GPU 热路径。prefill / decode 拆不开这一次 generate，
-        # 所以打开 JJ_GEN_TIMING，让 generate_loop_run 自己打印那两段。
+        # 因为那是 CPU 词表，不是 GPU 热路径。prefill / decode 由 generate_timed 填写。
         t_load0 = time.perf_counter()
         model = transformer_model_me.create_model(**cfg, weight_dtype="f16")
         engine = None
+        completion = ""
         try:
             transformer_model_me.load_weights_from_safetensors_hf_llama(model, st_link)
             vram_probe_me.print_mem("infer_after_load")
             engine = inference_engine_me.create_engine(model)
             load_ms = (time.perf_counter() - t_load0) * 1000.0
-            print(f"timing load_ms={load_ms:.1f}")
             vram_probe_me.print_mem("infer_after_ie_create")
 
-            # 生产步进：GenerateLoop 在 GPU 上采样，回 host 只有新 token id。
-            os.environ["JJ_GEN_TIMING"] = "1"
-            new_ids = generate_loop_me.generate(
-                engine,
-                np.array(prompt_ids, dtype=np.int32),
-                max_new_tokens,
-                eos_token_id=hf_tokenizer.eos_token_id(tokenizer),
-                top_k=top_k,
-                seed=seed,
-            )
-            completion = hf_tokenizer.decode(new_ids, tokenizer)
-            vram_probe_me.print_mem("infer_after_generate")
-            print(f"new_ids={list(new_ids)}")
-            print(f"completion={completion}")
+            prompt_arr = np.array(prompt_ids, dtype=np.int32)
+            eos_id = hf_tokenizer.eos_token_id(tokenizer)
+            n_rep = max(1, int(repeats))
+            ttfts: list[float] = []
+            itl_means: list[float] = []
+            for rep in range(n_rep):
+                if rep > 0:
+                    inference_engine_me.reset_engine(engine)
+                sampler = infer_metrics.PowerSampler(dt_s=0.5)
+                sampler.start()
+                new_ids, raw = generate_loop_me.generate_timed(
+                    engine,
+                    prompt_arr,
+                    max_new_tokens,
+                    eos_token_id=eos_id,
+                    top_k=top_k,
+                    seed=seed,
+                )
+                sampler.stop()
+                used_mib, free_mib = _vram_mib()
+                power = sampler.summary(num_generated=len(new_ids))
+                fields = infer_metrics.derive_fields(
+                    raw,
+                    load_ms=load_ms,
+                    vram_used_mib=used_mib,
+                    vram_free_mib=free_mib,
+                    power=power,
+                    concurrency=1,
+                )
+                if fields["ttft_ms"] is not None:
+                    ttfts.append(float(fields["ttft_ms"]))
+                if fields["itl_ms_mean"] is not None:
+                    itl_means.append(float(fields["itl_ms_mean"]))
+                completion = hf_tokenizer.decode(new_ids, tokenizer)
+                vram_probe_me.print_mem("infer_after_generate")
+                print(f"new_ids={list(new_ids)}", flush=True)
+                print(f"completion={completion}", flush=True)
+                print(infer_metrics.format_report(fields), flush=True)
+            if n_rep > 1:
+                print(infer_metrics.format_repeat_report(ttfts, itl_means), flush=True)
             return completion
         finally:
             if engine is not None:
@@ -183,6 +219,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--max-seq", type=int, default=_DEFAULT_MAX_SEQ)
     parser.add_argument("--top-k", type=int, default=1)
     parser.add_argument("--seed", type=int, default=0)
+    parser.add_argument("--repeats", type=int, default=1, help="同一份权重上重复 generate 的次数")
     args = parser.parse_args(argv)
     run_once(
         prompt=args.prompt,
@@ -190,6 +227,7 @@ def main(argv: list[str] | None = None) -> int:
         max_seq_len=args.max_seq,
         top_k=args.top_k,
         seed=args.seed,
+        repeats=args.repeats,
     )
     return 0
 

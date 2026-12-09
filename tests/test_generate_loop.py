@@ -125,6 +125,28 @@ def test_generate_loop_binding_prefill_decode() -> None:
         _cleanup(model, engine, fixture_dir)
 
 
+def test_generate_timed_itl_mean_matches_decode_ms() -> None:
+    """逐步 ITL 的均值必须等于 decode_ms / decode_steps。"""
+    model, engine, fixture_dir = _setup_engine()
+    try:
+        prompt = np.array([3, 17, 42], dtype=np.int32)
+        max_new = 6
+        out, raw = generate_loop_me.generate_timed(engine, prompt, max_new)
+        assert len(out) == max_new
+        assert raw["decode_steps"] == max_new - 1
+        assert raw["prompt_len"] == len(prompt)
+        itl = list(raw["itl_ms"])
+        assert len(itl) == raw["decode_steps"]
+        mean = sum(itl) / len(itl)
+        from_total = raw["decode_ms"] / float(raw["decode_steps"])
+        assert abs(mean - from_total) < 1e-6
+        assert raw["prefill_ms"] > 0.0
+        assert raw["decode_ms"] > 0.0
+        print("Passed test_generate_timed_itl_mean_matches_decode_ms")
+    finally:
+        _cleanup(model, engine, fixture_dir)
+
+
 def test_generate_loop_binding_eos_stop() -> None:
     model, engine, fixture_dir = _setup_engine()
     try:
@@ -305,6 +327,7 @@ def test_generate_top_p_one_uses_top_k_path() -> None:
 if __name__ == "__main__":
     test_generate_loop_chunked_prefill_over_fa_max()
     test_generate_loop_binding_prefill_decode()
+    test_generate_timed_itl_mean_matches_decode_ms()
     test_generate_loop_binding_eos_stop()
     test_sampler_top_k_host_in_top_set()
     test_sampler_top_k_host_reproducible()

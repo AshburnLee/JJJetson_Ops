@@ -487,6 +487,18 @@ target_link_libraries(freq_probe_me PRIVATE
 
 set_python_module_props(freq_probe_me)
 
+add_library(power_probe_me MODULE
+  power_probe_binding.cpp
+  $<TARGET_OBJECTS:power_probe_model>
+)
+
+target_link_libraries(power_probe_me PRIVATE
+  pybind11::module
+  ${Python3_LIBRARIES}
+)
+
+set_python_module_props(power_probe_me)
+
 add_library(transformer_model_me MODULE
   transformer_model_binding.cpp
   $<TARGET_OBJECTS:transformer_model>
@@ -599,6 +611,7 @@ if(CMAKE_BUILD_TYPE MATCHES "Debug")
             weight_loader_me
             vram_probe_me
             freq_probe_me
+            power_probe_me
             transformer_model_me
             inference_engine_me
             generate_loop_me)

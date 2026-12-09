@@ -189,6 +189,7 @@ out_capacity      容量；须 >= max_new_tokens
 
 ~~~python
 generate(engine_handle, prompt_token_ids, max_new_tokens, eos_token_id=-1, top_k=1, seed=0, temperature=1.0, top_p=1.0) -> list[int]
+generate_timed(...) -> (list[int], dict)   # 产品脚本用；raw 见下方墙钟原料
 ~~~
 
 - `prompt_token_ids`：非空 1-D `int32` numpy array；
@@ -199,27 +200,23 @@ generate(engine_handle, prompt_token_ids, max_new_tokens, eos_token_id=-1, top_k
 
 ---
 
-## 墙钟分段（`JJ_GEN_TIMING`）
+## 墙钟原料（`generate_timed`）
 
-`generate()` 签名不变。产品脚本要拆 prefill / decode 时，在调用前设置环境变量 `JJ_GEN_TIMING=1`。`generate_loop_run` 会在成功返回前向 stdout 打一行：
-
-~~~
-timing prefill_ms=1200.0 decode_ms=6300.0 decode_steps=63 decode_ms_per_token=100.00 decode_tokens_per_s=10.00
-~~~
-
-含义：
+`generate()` 签名不变，单测继续用，不填指标。产品脚本调 `generate_timed`，返回 `(token_ids, raw)`。`raw` 只有原料，没有 P99 和三块表：
 
 ~~~
-字段                     量的是什么
-────────────────────────────────────────────────────────────────
-prefill_ms               写完 prompt KV，并 sample 出第一个新 token
-decode_ms                之后每一次 T=1 的 sample；不含 tokenizer.decode
-decode_steps             实际跑了几次 decode，等于写入个数减 1
-decode_ms_per_token      decode_ms / decode_steps
-decode_tokens_per_s      decode_steps / (decode_ms / 1000)
+prefill_ms     写完 prompt KV，并 sample 出第一个新 token
+decode_ms      各步 T=1 sample 墙钟之和
+decode_steps   实际跑了几次 decode，等于写入个数减 1
+prompt_len     入参抄回
+itl_ms         每一步 decode 的毫秒数，长度等于 decode_steps
 ~~~
 
-第一个新 token 算在 prefill 里，所以 `max_new=64` 且没有提前 EOS 时，`decode_steps` 是 63。load（`create_model` 到 `create_engine`）由 `py/run_tinyllama_22layer.py` 自己用 `time.perf_counter()` 打印 `timing load_ms=...`。单测默认不设这个变量，因此不会多打这一行。
+第一个新 token 算在 prefill 里，所以 `max_new=64` 且没有提前 EOS 时，`decode_steps` 是 63。分位、吞吐和三块 ASCII 表由 `py/infer_metrics.py` 在 `completion=` 之后打印。C++ 不 fprintf 墙钟。
+
+~~~python
+ids, raw = generate_loop_me.generate_timed(engine, prompt_ids, max_new_tokens, eos_token_id=-1, top_k=1, seed=0, temperature=1.0, top_p=1.0)
+~~~
 
 
 ---

@@ -38,6 +38,7 @@ API 契约、算子 device API、集成数据流、walkthrough 示例。
 | [tokenizer_api.md](guide/tokenizer_api.md) | 引擎外 Tokenizer：encode / decode / generate_text（Python） |
 | [orin_vram_budget.md](guide/orin_vram_budget.md) | Orin 显存账 + `vram_probe_me` 探针 API |
 | [freq_probe.md](guide/freq_probe.md) | CPU/GPU 实时频率 vs max（`freq_probe_me`，可与 vram 一起打点） |
+| [power_probe.md](guide/power_probe.md) | INA3221 VDD_IN 整机功率（`power_probe_me`） |
 | [sampler-temperature.md](guide/sampler-temperature.md) | Sampler temperature：控制什么、为何需要、与 top_k 关系 |
 | [sampler-top-p.md](guide/sampler-top-p.md) | Sampler top-p（nucleus）：在干什么、与 top_k/temperature 组合 |
 
@@ -47,10 +48,11 @@ API 契约、算子 device API、集成数据流、walkthrough 示例。
 |------|------|
 | [debug-e2e.md](debug-e2e.md) | Engine vs HF logits：T=1 / embed / FA 末 tile 切开排查 |
 
-## reference/ — 参考 / 性能
+## 仓库根目录 — 参考 / 性能
 
-性能基线、优化点备忘，非 lifecycle 主图纸。
+性能基线、优化点备忘，非 lifecycle 主图纸。文件在 `JJJetson_Ops/` 根目录。
 
 | 文件 | 内容 |
 |------|------|
-| [baseline-perf.md](reference/baseline-perf.md) | Orin 性能：22 层 E0/E1 墙钟 + kernel 优化点 |
+| [perf-infer.md](../perf-infer.md) | 22 层产品脚本墙钟（E0 / E1） |
+| [perf-ops.md](../perf-ops.md) | 算子 kernel 实现要点和 duration |
