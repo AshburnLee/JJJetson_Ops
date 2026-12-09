@@ -31,12 +31,16 @@ def _logits_ref(
     num_layers: int,
     pos_offset: int,
     kv_caches: list[tr.KvCacheRef],
+    f16w: bool = False,
 ) -> np.ndarray:
     num_tokens = int(token_ids.shape[0])
     hidden = tme._embed_ref(tensors["embed"], token_ids, num_tokens)
     hidden_4d = np.asfortranarray(hidden.reshape(HIDDEN_SIZE, num_tokens, 1, 1))
-    normed = tief._chain_layers_ref(hidden_4d, tensors, num_layers, pos_offset, kv_caches)
+    normed = tief._chain_layers_ref(
+        hidden_4d, tensors, num_layers, pos_offset, kv_caches, f16w=f16w
+    )
     h2 = normed.reshape(HIDDEN_SIZE, num_tokens, order="F")
+    # lm_head 的 F16 路径仍是 half 权重升 F32 再乘 F32 hidden，不是 GemmEx。
     return tme._lm_head_ref(h2, tensors["lm_head"], tensors["embed"], False, num_tokens)
 
 
@@ -150,7 +154,8 @@ def test_engine_forward_token_hf_llama_safetensors() -> None:
 
 
 def test_engine_forward_token_f16w() -> None:
-    # 1 层 F16 权重 + F32 激活；ref 用同一张表 half 再升 F32。
+    # 1 层 F16 权重。Linear 参考走 forward_host_f16w，和引擎里的 GemmEx 同一条接口；
+    # embed / lm_head 仍按 half 升 F32 再 gather / 点乘，因为那两处不是 GemmEx。
     np.random.seed(SEED + 4)
     cfg = tief._config(1)
     tensors = tief._fixture_tensors(1)
@@ -171,7 +176,7 @@ def test_engine_forward_token_f16w() -> None:
         assert inference_engine_me.kv_cache_len(engine) == NUM_PREFILL
 
         kv = [tr.KvCacheRef(HEAD_DIM, MAX_SEQ_LEN, NUM_KV_HEADS)]
-        ref = _logits_ref(token_ids, tensors_f16, 1, 0, kv)
+        ref = _logits_ref(token_ids, tensors_f16, 1, 0, kv, f16w=True)
         max_abs = np.max(np.abs(logits_out - ref))
         assert np.allclose(logits_out, ref, atol=2e-2, rtol=2e-2), f"max_abs_diff={max_abs:e}"
         print("Passed test_engine_forward_token_f16w")

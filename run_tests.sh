@@ -35,6 +35,9 @@
 #   ./run_tests.sh --suite test_weight_loader.py
 #   ./run_tests.sh --suite tests/test_weight_loader.py --case test_hf_llama_safetensors_name_map
 #
+# 终端里会把以 Passed 开头的行打成绿色，把 Test failed / Traceback / AssertionError
+# 打成红色。输出被重定向到文件时不上色，避免日志里夹杂 ESC 码。
+#
 set -euo pipefail
 # set -x
 
@@ -42,6 +45,33 @@ ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 cd "${ROOT_DIR}"
 
 export PYTHONPATH="${ROOT_DIR}/python:${ROOT_DIR}/py:${ROOT_DIR}/tests:${PYTHONPATH-}"
+
+# 只在 stdout 连着真正的终端时上色。例：./run_tests.sh 直接跑会有颜色；
+# ./run_tests.sh > log.txt 则 C_GREEN 是空字符串，awk 仍原样打印。
+if [[ -t 1 ]]; then
+  C_GREEN=$'\033[32m'
+  C_RED=$'\033[31m'
+  C_RESET=$'\033[0m'
+else
+  C_GREEN=""
+  C_RED=""
+  C_RESET=""
+fi
+
+fail_msg() {
+  echo "${C_RED}$*${C_RESET}"
+}
+
+# 把 Python 单测的 stdout/stderr 按行染色。
+# 例：输入 "Passed test_linear" -> 整行绿色；输入 "AssertionError: max_abs_diff=1"
+# -> 整行红色；其它行不动。
+colorize_test_output() {
+  awk -v g="${C_GREEN}" -v r="${C_RED}" -v z="${C_RESET}" '
+    /^Passed/ { print g $0 z; next }
+    /^Traceback/ || /^AssertionError/ || /^[A-Za-z.]*Error:/ { print r $0 z; next }
+    { print }
+  '
+}
 
 usage() {
   cat <<EOF
@@ -130,7 +160,7 @@ resolve_suite_path() {
 run_test_file() {
   local test_file="$1"
   echo "===== ${PYTHON} ${test_file} ====="
-  "${PYTHON}" "${test_file}"
+  "${PYTHON}" "${test_file}" 2>&1 | colorize_test_output
 }
 
 run_test_case() {
@@ -139,7 +169,7 @@ run_test_case() {
   local module_name
   module_name="$(basename "${test_file}" .py)"
   echo "===== ${PYTHON} -c ${module_name}.${case_name}() ====="
-  "${PYTHON}" -c "import ${module_name} as _m; _m.${case_name}()"
+  "${PYTHON}" -c "import ${module_name} as _m; _m.${case_name}()" 2>&1 | colorize_test_output
 }
 
 status=0
@@ -151,12 +181,12 @@ if [[ -n "${SUITE}" ]]; then
   }
   if [[ -n "${CASE}" ]]; then
     if ! run_test_case "${test_file}" "${CASE}"; then
-      echo "Test failed: ${test_file} :: ${CASE}"
+      fail_msg "Test failed: ${test_file} :: ${CASE}"
       status=1
     fi
   else
     if ! run_test_file "${test_file}"; then
-      echo "Test failed: ${test_file}"
+      fail_msg "Test failed: ${test_file}"
       status=1
     fi
   fi
@@ -165,7 +195,7 @@ fi
 
 while IFS= read -r -d '' test_file; do
   if ! run_test_file "${test_file}"; then
-    echo "Test failed: ${test_file}"
+    fail_msg "Test failed: ${test_file}"
     status=1
   fi
 done < <(find "${ROOT_DIR}/tests" -maxdepth 2 -name "test_*.py" -print0 | sort -z)

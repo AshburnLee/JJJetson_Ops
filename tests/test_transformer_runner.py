@@ -37,18 +37,61 @@ def _silu_np(x: np.ndarray) -> np.ndarray:
     return out
 
 
+def _as_f16_weight(weight_np: np.ndarray) -> np.ndarray:
+    if weight_np.dtype == np.float16:
+        return weight_np
+    return weight_np.astype(np.float16)
+
+
 def _fused_add_norm(
     input_np: np.ndarray,
     residual_np: np.ndarray,
     weight_np: np.ndarray,
     num_tokens: int,
+    f16w: bool = False,
 ) -> tuple[np.ndarray, np.ndarray]:
     input_me = np.array(input_np, copy=True, order="F")
     residual_me = np.array(residual_np, copy=True, order="F")
-    rms_norm_fused_add_me.forward_host(
-        input_me, residual_me, weight_np, HIDDEN_SIZE, num_tokens, RMS_NORM_EPS
-    )
+    if f16w:
+        # 引擎 F16 路径走 fused RMSNorm 的 f16w kernel，scale 按 half 解释。
+        rms_norm_fused_add_me.forward_host_f16w(
+            input_me,
+            residual_me,
+            _as_f16_weight(weight_np),
+            HIDDEN_SIZE,
+            num_tokens,
+            RMS_NORM_EPS,
+        )
+    else:
+        rms_norm_fused_add_me.forward_host(
+            input_me, residual_me, weight_np, HIDDEN_SIZE, num_tokens, RMS_NORM_EPS
+        )
     return input_me, residual_me
+
+
+def _linear_host(
+    input_np: np.ndarray,
+    weight_np: np.ndarray,
+    output_np: np.ndarray,
+    in_features: int,
+    num_tokens: int,
+    out_features: int,
+    f16w: bool,
+) -> None:
+    if f16w:
+        # 与 linear_forward_device_f16w 同一条 host 包装：x 转 F16，再 GemmEx。
+        linear_me.forward_host_f16w(
+            input_np,
+            _as_f16_weight(weight_np),
+            output_np,
+            in_features,
+            num_tokens,
+            out_features,
+        )
+    else:
+        linear_me.forward_host(
+            input_np, weight_np, output_np, in_features, num_tokens, out_features
+        )
 
 
 def _rope_qk_ref(
@@ -137,19 +180,22 @@ def chain_linear_me_ref_step(
     w_post_attention_layernorm: np.ndarray,
     pos_offset: int,
     kv_cache: KvCacheRef,
+    f16w: bool = False,
 ) -> np.ndarray:
     num_tokens = hidden_np.shape[1]
     batch = hidden_np.shape[3]
 
     residual_zero = np.zeros_like(hidden_np, order="F")
-    h_norm, residual_h = _fused_add_norm(hidden_np, residual_zero, w_input_layernorm, num_tokens)
+    h_norm, residual_h = _fused_add_norm(
+        hidden_np, residual_zero, w_input_layernorm, num_tokens, f16w=f16w
+    )
 
     q = np.zeros((Q_DIM, num_tokens, 1, batch), dtype=np.float32, order="F")
     k = np.zeros((KV_DIM, num_tokens, 1, batch), dtype=np.float32, order="F")
     v = np.zeros((KV_DIM, num_tokens, 1, batch), dtype=np.float32, order="F")
-    linear_me.forward_host(h_norm, w_q, q, HIDDEN_SIZE, num_tokens, Q_DIM)
-    linear_me.forward_host(h_norm, w_k, k, HIDDEN_SIZE, num_tokens, KV_DIM)
-    linear_me.forward_host(h_norm, w_v, v, HIDDEN_SIZE, num_tokens, KV_DIM)
+    _linear_host(h_norm, w_q, q, HIDDEN_SIZE, num_tokens, Q_DIM, f16w)
+    _linear_host(h_norm, w_k, k, HIDDEN_SIZE, num_tokens, KV_DIM, f16w)
+    _linear_host(h_norm, w_v, v, HIDDEN_SIZE, num_tokens, KV_DIM, f16w)
 
     q, k = _rope_qk_ref(q, k, pos_offset, num_tokens)
 
@@ -168,20 +214,20 @@ def chain_linear_me_ref_step(
     fa_dst_unpack_me.forward_host(fa_out, flat, HEAD_DIM, num_tokens, NUM_Q_HEADS)
     fa_q = flat.reshape(Q_DIM, num_tokens, 1, batch, order="F")
     attn_out = np.zeros((HIDDEN_SIZE, num_tokens, 1, batch), dtype=np.float32, order="F")
-    linear_me.forward_host(fa_q, w_o, attn_out, Q_DIM, num_tokens, HIDDEN_SIZE)
+    _linear_host(fa_q, w_o, attn_out, Q_DIM, num_tokens, HIDDEN_SIZE, f16w)
 
     h_ffn_in, residual_mid = _fused_add_norm(
-        attn_out, residual_h, w_post_attention_layernorm, num_tokens
+        attn_out, residual_h, w_post_attention_layernorm, num_tokens, f16w=f16w
     )
 
     gate = np.zeros((INTERMEDIATE_SIZE, num_tokens, 1, batch), dtype=np.float32, order="F")
     up = np.zeros((INTERMEDIATE_SIZE, num_tokens, 1, batch), dtype=np.float32, order="F")
-    linear_me.forward_host(h_ffn_in, w_gate, gate, HIDDEN_SIZE, num_tokens, INTERMEDIATE_SIZE)
-    linear_me.forward_host(h_ffn_in, w_up, up, HIDDEN_SIZE, num_tokens, INTERMEDIATE_SIZE)
+    _linear_host(h_ffn_in, w_gate, gate, HIDDEN_SIZE, num_tokens, INTERMEDIATE_SIZE, f16w)
+    _linear_host(h_ffn_in, w_up, up, HIDDEN_SIZE, num_tokens, INTERMEDIATE_SIZE, f16w)
 
     ffn_mid = (_silu_np(gate) * up).astype(np.float32, order="F")
     ffn_out = np.zeros((HIDDEN_SIZE, num_tokens, 1, batch), dtype=np.float32, order="F")
-    linear_me.forward_host(ffn_mid, w_down, ffn_out, INTERMEDIATE_SIZE, num_tokens, HIDDEN_SIZE)
+    _linear_host(ffn_mid, w_down, ffn_out, INTERMEDIATE_SIZE, num_tokens, HIDDEN_SIZE, f16w)
 
     layer_out = np.zeros((HIDDEN_SIZE, num_tokens, 1, batch), dtype=np.float32, order="F")
     elementwise_me.forward_host("add", residual_mid, ffn_out, layer_out)

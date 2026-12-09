@@ -3,15 +3,19 @@
 #
 # 这就是对着 py/run_tinyllama_22layer.py 实际跑过的那套开关：
 # process-tree 采样、cuda+nvtx、cuda-memory-usage、Orin ga10b-gfxt。
+# --tight-vmem 会拿掉 cuda-memory-usage 和 gpu-metrics，只留 cuda+nvtx，省统一内存。
+# 没有这个选项时仍是上面那套完整开关。选项可以写在拷贝地址前面或紧跟在后面。
 # 只有 SQLITE_NEED=true 时才加 --export=sqlite。sqlite 只留在本机，永远不拷到 Windows。
 # 不采 osrt。sudo nsys 不带 -E，用 env 把 HOME / PYTHON / PYTHONPATH / JJ_* 传进被测进程。
 #
 # 用法（在 JJJetson_Ops 根目录，conda 环境是 cuda-ops）：
 #   ./scripts/nsys_profile_python.sh <用户名@地址[:远程路径]> \
 #     python py/run_tinyllama_22layer.py --prompt 介绍你自己 --max-new 64 --max-seq 256 --top-k 1 --seed 0
+#   ./scripts/nsys_profile_python.sh --tight-vmem "$JJ_NSYS_WIN_SCP" \
+#     python py/run_tinyllama_22layer.py --prompt 介绍你自己 --max-new 64 --max-seq 256 --top-k 1 --seed 0
 #   SQLITE_NEED=true ./scripts/nsys_profile_python.sh <用户名@地址[:远程路径]> \
 #     python py/run_tinyllama_22layer.py --prompt 介绍你自己 --max-new 64
-# 拷贝目标必须作为第一个参数写在命令行上，脚本不读 .cridential.log、也不默认地址。
+# 拷贝目标必须写在命令行上（可紧跟在 --tight-vmem 后面）。脚本不读 .cridential.log、也不默认地址。
 # 本机可以把地址放在 gitignore 的 .cridential.log，source 之后把 $JJ_NSYS_WIN_SCP 传进来。
 # 只给 用户名@地址 时，远程路径是 D:nsys-space。
 # 这台 Windows OpenSSH 认的是 D:nsys-space（盘符和目录名中间不要 /）。
@@ -20,9 +24,11 @@
 set -euo pipefail
 
 usage() {
-  echo "用法: $0 <用户名@地址[:远程路径]> <完整的 python 命令>" >&2
+  echo "用法: $0 [--tight-vmem] <用户名@地址[:远程路径]> [--tight-vmem] <完整的 python 命令>" >&2
   echo "例:   $0 alice@192.0.2.10 python py/run_tinyllama_22layer.py --prompt 介绍你自己 --max-new 64 --max-seq 256 --top-k 1 --seed 0" >&2
+  echo "     $0 --tight-vmem \"\$JJ_NSYS_WIN_SCP\" python py/run_tinyllama_22layer.py --prompt 介绍你自己 --max-new 64 --max-seq 256 --top-k 1 --seed 0" >&2
   echo "或:   source .cridential.log && $0 \"\$JJ_NSYS_WIN_SCP\" python ..." >&2
+  echo "--tight-vmem：不采 cuda-memory-usage 和 gpu-metrics，只留 --trace=cuda,nvtx。" >&2
 }
 
 OPS_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -31,6 +37,12 @@ EXPORT_SQLITE=0
 if [[ "${SQLITE_NEED:-}" == "true" ]]; then
   EXPORT_SQLITE=1
 fi
+
+TIGHT_VMEM=0
+while [[ $# -gt 0 && "$1" == --tight-vmem ]]; do
+  TIGHT_VMEM=1
+  shift
+done
 
 if [[ $# -ge 1 && "$1" == *@* ]]; then
   WIN_SCP="$1"
@@ -43,6 +55,11 @@ fi
 if [[ "${WIN_SCP}" != *@*:* ]]; then
   WIN_SCP="${WIN_SCP}:D:nsys-space"
 fi
+
+while [[ $# -gt 0 && "$1" == --tight-vmem ]]; do
+  TIGHT_VMEM=1
+  shift
+done
 
 if [[ $# -lt 1 ]]; then
   usage
@@ -83,6 +100,11 @@ if [[ "${EXPORT_SQLITE}" -eq 1 ]]; then
 else
   echo "nsys profile -> ${REP} （不导出 sqlite）"
 fi
+if [[ "${TIGHT_VMEM}" -eq 1 ]]; then
+  echo "mode: tight-vmem（只采 cuda+nvtx，不开 cuda-memory-usage / gpu-metrics）"
+else
+  echo "mode: full（cuda+nvtx + cuda-memory-usage + gpu-metrics）"
+fi
 echo "cmd: ${CMD[*]}"
 
 NSYS=(nsys)
@@ -98,18 +120,23 @@ while IFS= read -r v; do
 done < <(compgen -v JJ_ || true)
 
 # GPU Metrics 在 Orin 上要 root。不要 osrt，否则时间线上会多一行 ioctl。
+# --tight-vmem 时不采显存账和 GPU 计数器，只留 CUDA / NVTX 时间线，减轻 host 占用。
 NSYS_PROFILE_ARGS=(
   profile
   --sample=process-tree
   --cpuctxsw=process-tree
   --trace=cuda,nvtx
-  --cuda-memory-usage=true
-  --gpu-metrics-devices=all
-  --gpu-metrics-set=ga10b-gfxt
-  --gpu-metrics-frequency=10000
   --force-overwrite=true
   -o "${OUT_PREFIX}"
 )
+if [[ "${TIGHT_VMEM}" -eq 0 ]]; then
+  NSYS_PROFILE_ARGS+=(
+    --cuda-memory-usage=true
+    --gpu-metrics-devices=all
+    --gpu-metrics-set=ga10b-gfxt
+    --gpu-metrics-frequency=10000
+  )
+fi
 if [[ "${EXPORT_SQLITE}" -eq 1 ]]; then
   NSYS_PROFILE_ARGS+=(--export=sqlite)
 fi

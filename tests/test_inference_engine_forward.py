@@ -93,13 +93,17 @@ def _layer_weights_from_fixture(
     }
 
 
-def _rms_norm_ref(hidden: np.ndarray, weight: np.ndarray) -> np.ndarray:
+def _rms_norm_ref(hidden: np.ndarray, weight: np.ndarray, f16w: bool = False) -> np.ndarray:
     import rms_norm_me
 
     num_tokens = hidden.shape[1]
     h2 = np.asfortranarray(hidden.reshape(HIDDEN_SIZE, num_tokens))
     out2 = np.zeros_like(h2)
-    rms_norm_me.forward_host(h2, weight, out2, HIDDEN_SIZE, num_tokens, EPS)
+    if f16w:
+        w16 = weight if weight.dtype == np.float16 else weight.astype(np.float16)
+        rms_norm_me.forward_host_f16w(h2, w16, out2, HIDDEN_SIZE, num_tokens, EPS)
+    else:
+        rms_norm_me.forward_host(h2, weight, out2, HIDDEN_SIZE, num_tokens, EPS)
     return out2.reshape(hidden.shape, order="F")
 
 
@@ -109,6 +113,7 @@ def _chain_layers_ref(
     num_layers: int,
     pos_offset: int,
     kv_caches: list[tr.KvCacheRef],
+    f16w: bool = False,
 ) -> np.ndarray:
     h = hidden
     for layer_idx in range(num_layers):
@@ -126,8 +131,9 @@ def _chain_layers_ref(
             w["w_post_attention_layernorm"],
             pos_offset,
             kv_caches[layer_idx],
+            f16w=f16w,
         )
-    return _rms_norm_ref(h, tensors["final_norm"])
+    return _rms_norm_ref(h, tensors["final_norm"], f16w=f16w)
 
 
 def _setup_model_engine(num_layers: int) -> tuple[int, int, str, dict[str, np.ndarray]]:
