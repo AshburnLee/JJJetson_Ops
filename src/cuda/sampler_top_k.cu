@@ -176,8 +176,8 @@ extern "C" int sampler_top_k_device(void *stream, const float *d_logits, int voc
         sampler_top_k_kernel<<<1, 1, 0, s>>>(d_logits, vocab_size, k, temperature, seed,
                                              d_out_token);
     }
-    LAUNCH_CHECK();
-    CUDA_CHECK(cudaStreamSynchronize(s));
+    LAUNCH_CHECK_RETURN();
+    CUDA_CHECK_RETURN(cudaStreamSynchronize(s));
     return 0;
 }
 

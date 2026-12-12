@@ -123,7 +123,11 @@ static int *ie_d_pos_get(InferenceEngine *engine, int num_tokens, int pos_offset
     if (it != engine->pool.d_pos_by_tokens.end()) {
         d_pos = it->second;
     } else {
-        CUDA_CHECK(cudaMalloc(&d_pos, static_cast<size_t>(num_tokens) * sizeof(int)));
+        cudaError_t err = cudaMalloc(&d_pos, static_cast<size_t>(num_tokens) * sizeof(int));
+        if (err != cudaSuccess) {
+            std::fprintf(stderr, "ie_d_pos_get: cudaMalloc failed: %s\n", cudaGetErrorString(err));
+            return nullptr;
+        }
         engine->pool.d_pos_by_tokens[num_tokens] = d_pos;
     }
 
@@ -131,8 +135,12 @@ static int *ie_d_pos_get(InferenceEngine *engine, int num_tokens, int pos_offset
     for (int t = 0; t < num_tokens; ++t) {
         h_pos[t] = pos_offset + t;
     }
-    CUDA_CHECK(cudaMemcpyAsync(d_pos, h_pos, static_cast<size_t>(num_tokens) * sizeof(int),
-                               cudaMemcpyHostToDevice, stream));
+    cudaError_t err = cudaMemcpyAsync(d_pos, h_pos, static_cast<size_t>(num_tokens) * sizeof(int),
+                                      cudaMemcpyHostToDevice, stream);
+    if (err != cudaSuccess) {
+        std::fprintf(stderr, "ie_d_pos_get: H2D failed: %s\n", cudaGetErrorString(err));
+        return nullptr;
+    }
     return d_pos;
 }
 
@@ -353,8 +361,10 @@ extern "C" int ie_forward_device(InferenceEngine *engine, const InferenceForward
             std::fprintf(stderr, "ie_forward_device: embed failed\n");
             return -1;
         }
-    } else {
-        transformer_layer_copy_hidden_in(stream, buffers, ctx->d_hidden_in, hidden_size, T);
+    } else if (transformer_layer_copy_hidden_in(stream, buffers, ctx->d_hidden_in, hidden_size,
+                                                T) != 0) {
+        std::fprintf(stderr, "ie_forward_device: copy hidden_in failed\n");
+        return -1;
     }
 
     RopeCosSinCache *rope_cache = transformer_model_get_rope_cache(engine->model);
@@ -362,8 +372,11 @@ extern "C" int ie_forward_device(InferenceEngine *engine, const InferenceForward
     // step 3：N 个 Pre-LN block；每层写 KV[layer_idx]，此处仍不 advance_len
     for (int layer_idx = 0; layer_idx < num_layers; ++layer_idx) {
         if (layer_idx > 0) {
-            transformer_layer_copy_hidden_in(stream, buffers, buffers->d_hidden_out, hidden_size,
-                                             T);
+            if (transformer_layer_copy_hidden_in(stream, buffers, buffers->d_hidden_out,
+                                                 hidden_size, T) != 0) {
+                std::fprintf(stderr, "ie_forward_device: copy layer %d hidden failed\n", layer_idx);
+                return -1;
+            }
         }
         const TransformerLayerWeights *layer_weights =
             transformer_model_get_layer_weights(engine->model, layer_idx);
@@ -371,14 +384,18 @@ extern "C" int ie_forward_device(InferenceEngine *engine, const InferenceForward
             std::fprintf(stderr, "ie_forward_device: null layer %d weights\n", layer_idx);
             return -1;
         }
-        transformer_layer_linears_forward_device(
-            stream, engine->cublas_handle, buffers, layer_weights->d_w_input_layernorm,
-            layer_weights->d_w_post_attention_layernorm, layer_weights->d_w_q, layer_weights->d_w_k,
-            layer_weights->d_w_v, layer_weights->d_w_o, layer_weights->d_w_gate,
-            layer_weights->d_w_up, layer_weights->d_w_down, rope_cache, ctx->d_pos,
-            engine->kv_cache, layer_idx, engine->pool.d_k_fa_fp16, engine->pool.d_v_fa_fp16,
-            cfg->max_seq_len, cfg->head_dim, cfg->num_q_heads, cfg->num_kv_heads,
-            cfg->rms_norm_epsilon, transformer_model_get_weight_dtype(engine->model));
+        if (transformer_layer_linears_forward_device(
+                stream, engine->cublas_handle, buffers, layer_weights->d_w_input_layernorm,
+                layer_weights->d_w_post_attention_layernorm, layer_weights->d_w_q,
+                layer_weights->d_w_k, layer_weights->d_w_v, layer_weights->d_w_o,
+                layer_weights->d_w_gate, layer_weights->d_w_up, layer_weights->d_w_down, rope_cache,
+                ctx->d_pos, engine->kv_cache, layer_idx, engine->pool.d_k_fa_fp16,
+                engine->pool.d_v_fa_fp16, cfg->max_seq_len, cfg->head_dim, cfg->num_q_heads,
+                cfg->num_kv_heads, cfg->rms_norm_epsilon,
+                transformer_model_get_weight_dtype(engine->model)) != 0) {
+            std::fprintf(stderr, "ie_forward_device: layer %d failed\n", layer_idx);
+            return -1;
+        }
     }
 
     // step 4：全 layer KV append 完毕，推进 cache_len（例：L=0,T=3 -> L=3）
@@ -396,7 +413,11 @@ extern "C" int ie_forward_device(InferenceEngine *engine, const InferenceForward
     }
 
     // step 6：写出 hidden；可选 lm_head -> logits [vocab, T]（GenerateLoop 将来用末 token slice）
-    transformer_layer_copy_hidden_out(stream, ctx->d_hidden_out, buffers, hidden_size, T);
+    if (transformer_layer_copy_hidden_out(stream, ctx->d_hidden_out, buffers, hidden_size, T) !=
+        0) {
+        std::fprintf(stderr, "ie_forward_device: copy hidden_out failed\n");
+        return -1;
+    }
 
     if (ctx->d_logits != nullptr) {
         if (transformer_model_lm_head_forward_device(stream, engine->cublas_handle, engine->model,
@@ -407,7 +428,7 @@ extern "C" int ie_forward_device(InferenceEngine *engine, const InferenceForward
         }
     }
 
-    CUDA_CHECK(cudaStreamSynchronize(stream));
+    CUDA_CHECK_RETURN(cudaStreamSynchronize(stream));
     return 0;
 }
 
@@ -431,11 +452,14 @@ extern "C" int ie_forward_hidden_host(InferenceEngine *engine, const float *hidd
     float *d_hidden_in = nullptr;
     float *d_hidden_out = nullptr;
     int *d_pos = ie_d_pos_get(engine, num_tokens, pos_offset, stream);
+    if (d_pos == nullptr) {
+        return -1;
+    }
 
-    CUDA_CHECK(cudaMallocAsync(&d_hidden_in, hidden_bytes, stream));
-    CUDA_CHECK(cudaMallocAsync(&d_hidden_out, hidden_bytes, stream));
+    CUDA_CHECK_RETURN(cudaMallocAsync(&d_hidden_in, hidden_bytes, stream));
+    CUDA_CHECK_RETURN(cudaMallocAsync(&d_hidden_out, hidden_bytes, stream));
 
-    CUDA_CHECK(
+    CUDA_CHECK_RETURN(
         cudaMemcpyAsync(d_hidden_in, hidden_in_host, hidden_bytes, cudaMemcpyHostToDevice, stream));
 
     InferenceForwardCtx ctx{};
@@ -484,6 +508,9 @@ extern "C" int ie_forward_token_device(InferenceEngine *engine, const int *d_tok
 
     cudaStream_t stream = engine->stream;
     int *d_pos = ie_d_pos_get(engine, num_tokens, pos_offset, stream);
+    if (d_pos == nullptr) {
+        return -1;
+    }
 
     InferenceForwardCtx ctx{};
     ctx.num_tokens = num_tokens;
@@ -510,9 +537,9 @@ extern "C" int ie_forward_token_last_logits(InferenceEngine *engine, const int *
     }
 
     cudaStream_t stream = engine->stream;
-    CUDA_CHECK(cudaMemcpyAsync(engine->pool.d_token_ids, token_ids_host,
-                               static_cast<size_t>(num_tokens) * sizeof(int),
-                               cudaMemcpyHostToDevice, stream));
+    CUDA_CHECK_RETURN(cudaMemcpyAsync(engine->pool.d_token_ids, token_ids_host,
+                                      static_cast<size_t>(num_tokens) * sizeof(int),
+                                      cudaMemcpyHostToDevice, stream));
 
     const int rc = ie_forward_token_device(engine, engine->pool.d_token_ids, engine->pool.d_logits,
                                            num_tokens, pos_offset);
@@ -588,9 +615,9 @@ extern "C" int ie_forward_token_sample(InferenceEngine *engine, const int *token
         return -1;
     }
     // step 3：把那一个 token id 拷回 host
-    CUDA_CHECK(
+    CUDA_CHECK_RETURN(
         cudaMemcpyAsync(out_token_host, d_out_token, sizeof(int), cudaMemcpyDeviceToHost, stream));
-    CUDA_CHECK(cudaStreamSynchronize(stream));
+    CUDA_CHECK_RETURN(cudaStreamSynchronize(stream));
     return 0;
 }
 
@@ -610,8 +637,8 @@ extern "C" int ie_forward_token_host(InferenceEngine *engine, const int *token_i
     cudaStream_t stream = engine->stream;
     const size_t logits_bytes = static_cast<size_t>(engine->pool.vocab_size) *
                                 static_cast<size_t>(num_tokens) * sizeof(float);
-    CUDA_CHECK(cudaMemcpyAsync(logits_out_host, engine->pool.d_logits, logits_bytes,
-                               cudaMemcpyDeviceToHost, stream));
-    CUDA_CHECK(cudaStreamSynchronize(stream));
+    CUDA_CHECK_RETURN(cudaMemcpyAsync(logits_out_host, engine->pool.d_logits, logits_bytes,
+                                      cudaMemcpyDeviceToHost, stream));
+    CUDA_CHECK_RETURN(cudaStreamSynchronize(stream));
     return 0;
 }

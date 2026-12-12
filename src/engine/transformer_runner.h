@@ -71,15 +71,16 @@ transformer_layer_linear_buffers_create(int num_tokens, int hidden_size, int q_d
 
 void transformer_layer_linear_buffers_destroy(TransformerLayerLinearDeviceBuffers *buffers);
 
-void transformer_layer_copy_hidden_in(void *stream, TransformerLayerLinearDeviceBuffers *buffers,
-                                      const float *d_hidden_in, int hidden_size, int num_tokens);
+int transformer_layer_copy_hidden_in(void *stream, TransformerLayerLinearDeviceBuffers *buffers,
+                                     const float *d_hidden_in, int hidden_size, int num_tokens);
 
-void transformer_layer_copy_hidden_out(void *stream, float *d_hidden_out,
-                                       TransformerLayerLinearDeviceBuffers *buffers,
-                                       int hidden_size, int num_tokens);
+int transformer_layer_copy_hidden_out(void *stream, float *d_hidden_out,
+                                      TransformerLayerLinearDeviceBuffers *buffers, int hidden_size,
+                                      int num_tokens);
 
-// 单层 Pre-LN（fused add + RMSNorm）+ Linear + RoPE + KV cache + FA Attention + FFN
-void transformer_layer_linears_forward_device(
+// 单层 Pre-LN（fused add + RMSNorm）+ Linear + RoPE + KV cache + FA Attention + FFN。
+// 成功 0，失败 -1。失败时调用方不得 kv_cache_advance_len。
+int transformer_layer_linears_forward_device(
     void *stream, void *cublas_handle, TransformerLayerLinearDeviceBuffers *buffers,
     const float *d_w_input_layernorm, const float *d_w_post_attention_layernorm, const float *d_w_q,
     const float *d_w_k, const float *d_w_v, const float *d_w_o, const float *d_w_gate,

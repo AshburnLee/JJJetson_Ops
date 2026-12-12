@@ -380,16 +380,18 @@ __global__ void __launch_bounds__(256, 4)
 }
 
 template <int HEAD_DIM>
-static void fa_double_buffer_launch_templated(cudaStream_t stream, const half *d_q, const half *d_k,
-                                              const half *d_v, float *d_dst,
-                                              const FaDoubleBufferKernelParams &kparams) {
+static int fa_double_buffer_launch_templated(cudaStream_t stream, const half *d_q, const half *d_k,
+                                             const half *d_v, float *d_dst,
+                                             const FaDoubleBufferKernelParams &kparams) {
     cudaFuncAttributes attr{};
-    CUDA_CHECK(cudaFuncGetAttributes(&attr, (const void *)fa_kernel_double_buffer<HEAD_DIM>));
+    CUDA_CHECK_RETURN(
+        cudaFuncGetAttributes(&attr, (const void *)fa_kernel_double_buffer<HEAD_DIM>));
     const size_t static_shmem = static_cast<size_t>(attr.sharedSizeBytes);
     constexpr int kDefaultShmemPerBlock = 48 * 1024;
 
     int max_optin = 0;
-    CUDA_CHECK(cudaDeviceGetAttribute(&max_optin, cudaDevAttrMaxSharedMemoryPerBlockOptin, 0));
+    CUDA_CHECK_RETURN(
+        cudaDeviceGetAttribute(&max_optin, cudaDevAttrMaxSharedMemoryPerBlockOptin, 0));
 
     if (static_shmem > static_cast<size_t>(kDefaultShmemPerBlock)) {
         const int excess =
@@ -400,8 +402,9 @@ static void fa_double_buffer_launch_templated(cudaStream_t stream, const half *d
                     stderr, "[fa_double_buffer] head_dim=%d static shared %zu B exceeds optin=%d\n",
                     HEAD_DIM, static_shmem, max_optin);
             }
-            CUDA_CHECK(cudaFuncSetAttribute((void *)fa_kernel_double_buffer<HEAD_DIM>,
-                                            cudaFuncAttributeMaxDynamicSharedMemorySize, excess));
+            CUDA_CHECK_RETURN(cudaFuncSetAttribute((void *)fa_kernel_double_buffer<HEAD_DIM>,
+                                                   cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                                   excess));
         }
     }
 
@@ -411,7 +414,8 @@ static void fa_double_buffer_launch_templated(cudaStream_t stream, const half *d
     dim3 blocks(n_blocks, 1, 1);
     fa_kernel_double_buffer<HEAD_DIM>
         <<<blocks, threads, 0, stream>>>(d_q, d_k, d_v, d_dst, kparams);
-    LAUNCH_CHECK();
+    LAUNCH_CHECK_RETURN();
+    return 0;
 }
 
 } // namespace fa_db

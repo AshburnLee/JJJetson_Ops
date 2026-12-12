@@ -55,6 +55,7 @@ extern "C" int fa_dst_unpack_forward_device(void *stream, const float *d_src, fl
     const int blocks = (n_out + threads - 1) / threads;
     const cudaStream_t s = static_cast<cudaStream_t>(stream);
     fa_dst_unpack_kernel<<<blocks, threads, 0, s>>>(d_src, d_dst, head_dim, num_tokens, num_heads);
+    LAUNCH_CHECK_RETURN();
     return 0;
 }
 

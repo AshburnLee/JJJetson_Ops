@@ -19,21 +19,20 @@
 
 // 一层里 Q/K/V/O 和 gate/up/down 共 7 次 Linear，都在这里分流，免得写 7 遍 if/else。
 // 权重 F16 → 走 f16w kernel；权重 F32 → 走原来的 cuBLAS。hidden 进出都是 F32。
-static void layer_linear_dispatch(void *stream, void *cublas_handle, const float *input,
-                                  const float *weight, float *output, int in_features,
-                                  int out_features, int num_tokens, WeightDtype weight_dtype) {
+static int layer_linear_dispatch(void *stream, void *cublas_handle, const float *input,
+                                 const float *weight, float *output, int in_features,
+                                 int out_features, int num_tokens, WeightDtype weight_dtype) {
     if (weight_dtype == WEIGHT_DTYPE_F16) {
-        linear_forward_device_f16w(stream, cublas_handle, input, weight, output, in_features,
-                                   out_features, num_tokens);
-        return;
+        return linear_forward_device_f16w(stream, cublas_handle, input, weight, output, in_features,
+                                          out_features, num_tokens);
     }
     if (weight_dtype != WEIGHT_DTYPE_F32) {
         std::fprintf(stderr, "transformer_layer: unsupported weight_dtype=%d\n",
                      static_cast<int>(weight_dtype));
-        return;
+        return -1;
     }
-    linear_forward_device(stream, cublas_handle, input, weight, output, in_features, out_features,
-                          num_tokens);
+    return linear_forward_device(stream, cublas_handle, input, weight, output, in_features,
+                                 out_features, num_tokens);
 }
 
 // Attn 前、FFN 前各有一次 fused RMSNorm，也在这里分流（F16 权重的 scale 要走 f16w）。
@@ -154,46 +153,47 @@ void transformer_layer_linear_buffers_destroy(TransformerLayerLinearDeviceBuffer
     delete buffers;
 }
 
-void transformer_layer_copy_hidden_in(void *stream, TransformerLayerLinearDeviceBuffers *buffers,
-                                      const float *d_hidden_in, int hidden_size, int num_tokens) {
+int transformer_layer_copy_hidden_in(void *stream, TransformerLayerLinearDeviceBuffers *buffers,
+                                     const float *d_hidden_in, int hidden_size, int num_tokens) {
+    if (buffers == nullptr || d_hidden_in == nullptr) {
+        return -1;
+    }
     const cudaStream_t s = static_cast<cudaStream_t>(stream);
     const size_t bytes = transformer_col_major_bytes(hidden_size, num_tokens);
     if (d_hidden_in != buffers->d_hidden) {
-        CUDA_CHECK(
+        CUDA_CHECK_RETURN(
             cudaMemcpyAsync(buffers->d_hidden, d_hidden_in, bytes, cudaMemcpyDeviceToDevice, s));
     }
+    return 0;
 }
 
-void transformer_layer_copy_hidden_out(void *stream, float *d_hidden_out,
-                                       TransformerLayerLinearDeviceBuffers *buffers,
-                                       int hidden_size, int num_tokens) {
+int transformer_layer_copy_hidden_out(void *stream, float *d_hidden_out,
+                                      TransformerLayerLinearDeviceBuffers *buffers, int hidden_size,
+                                      int num_tokens) {
+    if (buffers == nullptr || d_hidden_out == nullptr) {
+        return -1;
+    }
     const cudaStream_t s = static_cast<cudaStream_t>(stream);
     const size_t bytes = transformer_col_major_bytes(hidden_size, num_tokens);
     if (d_hidden_out != buffers->d_hidden_out) {
-        CUDA_CHECK(cudaMemcpyAsync(d_hidden_out, buffers->d_hidden_out, bytes,
-                                   cudaMemcpyDeviceToDevice, s));
+        CUDA_CHECK_RETURN(cudaMemcpyAsync(d_hidden_out, buffers->d_hidden_out, bytes,
+                                          cudaMemcpyDeviceToDevice, s));
     }
+    return 0;
 }
 
-static void transformer_runner_copy_input(cudaStream_t stream,
+static int transformer_runner_copy_input(cudaStream_t stream,
+                                         TransformerLayerLinearDeviceBuffers *buffers,
+                                         const float *d_hidden_in, int hidden_size,
+                                         int num_tokens) {
+    return transformer_layer_copy_hidden_in(stream, buffers, d_hidden_in, hidden_size, num_tokens);
+}
+
+static int transformer_runner_copy_output(cudaStream_t stream, float *d_hidden_out,
                                           TransformerLayerLinearDeviceBuffers *buffers,
-                                          const float *d_hidden_in, int hidden_size,
-                                          int num_tokens) {
-    const size_t bytes = transformer_col_major_bytes(hidden_size, num_tokens);
-    if (d_hidden_in != buffers->d_hidden) {
-        CUDA_CHECK(cudaMemcpyAsync(buffers->d_hidden, d_hidden_in, bytes, cudaMemcpyDeviceToDevice,
-                                   stream));
-    }
-}
-
-static void transformer_runner_copy_output(cudaStream_t stream, float *d_hidden_out,
-                                           TransformerLayerLinearDeviceBuffers *buffers,
-                                           int hidden_size, int num_tokens) {
-    const size_t bytes = transformer_col_major_bytes(hidden_size, num_tokens);
-    if (d_hidden_out != buffers->d_hidden_out) {
-        CUDA_CHECK(cudaMemcpyAsync(d_hidden_out, buffers->d_hidden_out, bytes,
-                                   cudaMemcpyDeviceToDevice, stream));
-    }
+                                          int hidden_size, int num_tokens) {
+    return transformer_layer_copy_hidden_out(stream, d_hidden_out, buffers, hidden_size,
+                                             num_tokens);
 }
 
 // 单层 Pre-LN Transformer block 的生产算子链：一次调用跑完 Attn + FFN，写出层输出 hidden。
@@ -214,8 +214,8 @@ static void transformer_runner_copy_output(cudaStream_t stream, float *d_hidden_
 //   step 5) Pre-FFN RMSNorm+fused add -> gate/up -> SwiGLU -> down
 //   OUTPUT：buffers->d_hidden_out = residual + ffn [H,T]
 //
-// void 返回；失败只打 stderr，调用方勿假定 advance_len 已执行。
-extern "C" void transformer_layer_linears_forward_device(
+// 成功返回 0。失败返回 -1，此时不要 kv_cache_advance_len。
+extern "C" int transformer_layer_linears_forward_device(
     void *stream, void *cublas_handle, TransformerLayerLinearDeviceBuffers *buffers,
     const float *d_w_input_layernorm, const float *d_w_post_attention_layernorm, const float *d_w_q,
     const float *d_w_k, const float *d_w_v, const float *d_w_o, const float *d_w_gate,
@@ -223,6 +223,10 @@ extern "C" void transformer_layer_linears_forward_device(
     KVCache *kv_cache, int layer_idx, uint16_t *d_k_fa_fp16, uint16_t *d_v_fa_fp16, int max_seq_len,
     int head_dim, int num_q_heads, int num_kv_heads, float rms_norm_epsilon,
     WeightDtype weight_dtype) {
+    if (buffers == nullptr) {
+        std::fprintf(stderr, "transformer_layer: buffers is null\n");
+        return -1;
+    }
     const int H = buffers->hidden_size;
     const int T = buffers->num_tokens;
     const int Q = buffers->q_dim;
@@ -246,31 +250,40 @@ extern "C" void transformer_layer_linears_forward_device(
     d_hidden   = RMSNorm(h) * w_input      ← 供 Q/K/V Linear
     */
     // attn：Pre-Attn RMS -> O Linear
-    CUDA_CHECK(cudaMemsetAsync(buffers->d_residual, 0, hidden_bytes, s));
+    CUDA_CHECK_RETURN(cudaMemsetAsync(buffers->d_residual, 0, hidden_bytes, s));
     if (layer_rms_fused_dispatch(stream, buffers->d_hidden, buffers->d_residual,
                                  d_w_input_layernorm, H, T, rms_norm_epsilon, weight_dtype) != 0) {
         std::fprintf(stderr, "transformer_layer: pre-attn rms_norm_fused_add failed\n");
-        return;
+        return -1;
     }
     // step 2：Q/K/V Linear + RoPE
-    layer_linear_dispatch(stream, cublas_handle, buffers->d_hidden, d_w_q, buffers->d_q, H, Q, T,
-                          weight_dtype);
-    layer_linear_dispatch(stream, cublas_handle, buffers->d_hidden, d_w_k, buffers->d_k, H, KV, T,
-                          weight_dtype);
-    layer_linear_dispatch(stream, cublas_handle, buffers->d_hidden, d_w_v, buffers->d_v, H, KV, T,
-                          weight_dtype);
+    if (layer_linear_dispatch(stream, cublas_handle, buffers->d_hidden, d_w_q, buffers->d_q, H, Q,
+                              T, weight_dtype) != 0) {
+        std::fprintf(stderr, "transformer_layer: q linear failed\n");
+        return -1;
+    }
+    if (layer_linear_dispatch(stream, cublas_handle, buffers->d_hidden, d_w_k, buffers->d_k, H, KV,
+                              T, weight_dtype) != 0) {
+        std::fprintf(stderr, "transformer_layer: k linear failed\n");
+        return -1;
+    }
+    if (layer_linear_dispatch(stream, cublas_handle, buffers->d_hidden, d_w_v, buffers->d_v, H, KV,
+                              T, weight_dtype) != 0) {
+        std::fprintf(stderr, "transformer_layer: v linear failed\n");
+        return -1;
+    }
     // RoPE
     if (rope_cache != nullptr && d_pos != nullptr) {
         // RoPE 仅作用于 Q/K；V 不旋转。layout 与 d_q/d_k 的 [q_dim/kv_dim, T] col-major 兼容
         if (rope_neox_forward_device(stream, rope_cache, buffers->d_q, buffers->d_q, d_pos,
                                      head_dim, num_q_heads, T, 1) != 0) {
             std::fprintf(stderr, "transformer_layer: rope on Q failed\n");
-            return;
+            return -1;
         }
         if (rope_neox_forward_device(stream, rope_cache, buffers->d_k, buffers->d_k, d_pos,
                                      head_dim, num_kv_heads, T, 1) != 0) {
             std::fprintf(stderr, "transformer_layer: rope on K failed\n");
-            return;
+            return -1;
         }
     }
 
@@ -282,7 +295,7 @@ extern "C" void transformer_layer_linears_forward_device(
     if (qkv_pack_fp16_forward_device(stream, buffers->d_q, buffers->d_q_fp16, head_dim, T,
                                      num_q_heads) != 0) {
         std::fprintf(stderr, "transformer_layer: q pack fp16 failed\n");
-        return;
+        return -1;
     }
 
     /*
@@ -293,29 +306,29 @@ extern "C" void transformer_layer_linears_forward_device(
     */
     if (kv_cache == nullptr || d_k_fa_fp16 == nullptr || d_v_fa_fp16 == nullptr) {
         std::fprintf(stderr, "transformer_layer: kv_cache and FA fp16 buffers required\n");
-        return;
+        return -1;
     }
     const int cache_len_before = kv_cache_get_len(kv_cache);
     const int num_kv_tokens = cache_len_before + T;
     if (kv_cache_append_device(stream, kv_cache, layer_idx, buffers->d_k, buffers->d_v, T) != 0) {
         std::fprintf(stderr, "transformer_layer: kv_cache_append failed\n");
-        return;
+        return -1;
     }
     const float *d_k_cache = kv_cache_get_k_device_ptr(kv_cache, layer_idx);
     const float *d_v_cache = kv_cache_get_v_device_ptr(kv_cache, layer_idx);
     if (d_k_cache == nullptr || d_v_cache == nullptr) {
         std::fprintf(stderr, "transformer_layer: kv_cache device ptr is null\n");
-        return;
+        return -1;
     }
     if (kv_cache_cast_fp16_forward_device(stream, d_k_cache, d_k_fa_fp16, head_dim, max_seq_len,
                                           num_kv_heads, num_kv_tokens) != 0) {
         std::fprintf(stderr, "transformer_layer: kv_cache K cast fp16 failed\n");
-        return;
+        return -1;
     }
     if (kv_cache_cast_fp16_forward_device(stream, d_v_cache, d_v_fa_fp16, head_dim, max_seq_len,
                                           num_kv_heads, num_kv_tokens) != 0) {
         std::fprintf(stderr, "transformer_layer: kv_cache V cast fp16 failed\n");
-        return;
+        return -1;
     }
 
     FaDoubleBufferShape fa_shape{};
@@ -328,13 +341,13 @@ extern "C" void transformer_layer_linears_forward_device(
     fa_shape.q_pos_offset = cache_len_before;
     if (fa_double_buffer_validate_shape(&fa_shape) != 0) {
         std::fprintf(stderr, "transformer_layer: fa shape validation failed\n");
-        return;
+        return -1;
     }
     const float fa_scale = 1.0f / std::sqrt(static_cast<float>(head_dim));
     if (fa_double_buffer_forward_device(stream, &fa_shape, buffers->d_q_fp16, d_k_fa_fp16,
                                         d_v_fa_fp16, buffers->d_attn_out, fa_scale) != 0) {
         std::fprintf(stderr, "transformer_layer: fa_double_buffer failed\n");
-        return;
+        return -1;
     }
 
     // FA dst 是 [head_dim, T, H]，O Linear 要 [H*head_dim, T]。T=1 碰巧一样；T>1 必须拆。
@@ -342,12 +355,15 @@ extern "C" void transformer_layer_linears_forward_device(
     if (fa_dst_unpack_forward_device(stream, buffers->d_attn_out, buffers->d_q, head_dim, T,
                                      num_q_heads) != 0) {
         std::fprintf(stderr, "transformer_layer: fa dst unpack failed\n");
-        return;
+        return -1;
     }
 
     // step 4：O Linear
-    layer_linear_dispatch(stream, cublas_handle, buffers->d_q, d_w_o, buffers->d_hidden_mid, Q, H,
-                          T, weight_dtype);
+    if (layer_linear_dispatch(stream, cublas_handle, buffers->d_q, d_w_o, buffers->d_hidden_mid, Q,
+                              H, T, weight_dtype) != 0) {
+        std::fprintf(stderr, "transformer_layer: o linear failed\n");
+        return -1;
+    }
 
     // step 5：Pre-FFN RMSNorm + SwiGLU FFN
     // Pre-FFN:
@@ -368,20 +384,32 @@ extern "C" void transformer_layer_linears_forward_device(
                                  d_w_post_attention_layernorm, H, T, rms_norm_epsilon,
                                  weight_dtype) != 0) {
         std::fprintf(stderr, "transformer_layer: pre-ffn rms_norm_fused_add failed\n");
-        return;
+        return -1;
     }
 
     // FFN
-    layer_linear_dispatch(stream, cublas_handle, buffers->d_hidden_mid, d_w_gate, buffers->d_gate,
-                          H, I, T, weight_dtype);
-    layer_linear_dispatch(stream, cublas_handle, buffers->d_hidden_mid, d_w_up, buffers->d_up, H, I,
-                          T, weight_dtype);
+    if (layer_linear_dispatch(stream, cublas_handle, buffers->d_hidden_mid, d_w_gate,
+                              buffers->d_gate, H, I, T, weight_dtype) != 0) {
+        std::fprintf(stderr, "transformer_layer: gate linear failed\n");
+        return -1;
+    }
+    if (layer_linear_dispatch(stream, cublas_handle, buffers->d_hidden_mid, d_w_up, buffers->d_up,
+                              H, I, T, weight_dtype) != 0) {
+        std::fprintf(stderr, "transformer_layer: up linear failed\n");
+        return -1;
+    }
 
-    swiglu_silu_mul_launch_device(stream, buffers->d_gate, buffers->d_up, buffers->d_ffn_mid,
-                                  I * T);
+    if (swiglu_silu_mul_launch_device(stream, buffers->d_gate, buffers->d_up, buffers->d_ffn_mid,
+                                      I * T) != 0) {
+        std::fprintf(stderr, "transformer_layer: swiglu failed\n");
+        return -1;
+    }
 
-    layer_linear_dispatch(stream, cublas_handle, buffers->d_ffn_mid, d_w_down,
-                          buffers->d_hidden_out, I, H, T, weight_dtype);
+    if (layer_linear_dispatch(stream, cublas_handle, buffers->d_ffn_mid, d_w_down,
+                              buffers->d_hidden_out, I, H, T, weight_dtype) != 0) {
+        std::fprintf(stderr, "transformer_layer: down linear failed\n");
+        return -1;
+    }
 
     // step 6：Post-FFN residual add -> d_hidden_out
     // Post-FFN residual add：层输出 = d_residual + ffn_out
@@ -391,8 +419,9 @@ extern "C" void transformer_layer_linears_forward_device(
     if (elementwise_add_forward_device(stream, buffers->d_residual, buffers->d_hidden_out,
                                        buffers->d_hidden_out, n_hidden_elem) != 0) {
         std::fprintf(stderr, "transformer_layer: post-ffn elementwise_add failed\n");
-        return;
+        return -1;
     }
+    return 0;
 }
 
 // Weight 在 Runner create时，H2D 一次，存入Runner中
@@ -606,25 +635,32 @@ extern "C" int transformer_runner_forward_device(TransformerRunner *runner,
     cudaStream_t stream =
         ctx->stream != nullptr ? static_cast<cudaStream_t>(ctx->stream) : runner->stream;
     // 向 Device buffer D2D
-    transformer_runner_copy_input(stream, buffers, ctx->d_hidden_in, runner->hidden_size,
-                                  ctx->num_tokens);
+    if (transformer_runner_copy_input(stream, buffers, ctx->d_hidden_in, runner->hidden_size,
+                                      ctx->num_tokens) != 0) {
+        return -1;
+    }
 
-    transformer_layer_linears_forward_device(
-        stream, runner->cublas_handle, buffers, runner->d_w_input_layernorm,
-        runner->d_w_post_attention_layernorm, runner->d_w_q, runner->d_w_k, runner->d_w_v,
-        runner->d_w_o, runner->d_w_gate, runner->d_w_up, runner->d_w_down, runner->rope_cache,
-        ctx->d_pos, runner->kv_cache, 0, runner->d_k_fa_fp16, runner->d_v_fa_fp16,
-        runner->max_seq_len, runner->head_dim, runner->num_q_heads, runner->num_kv_heads,
-        kTransformerRmsNormEps, WEIGHT_DTYPE_F32);
+    if (transformer_layer_linears_forward_device(
+            stream, runner->cublas_handle, buffers, runner->d_w_input_layernorm,
+            runner->d_w_post_attention_layernorm, runner->d_w_q, runner->d_w_k, runner->d_w_v,
+            runner->d_w_o, runner->d_w_gate, runner->d_w_up, runner->d_w_down, runner->rope_cache,
+            ctx->d_pos, runner->kv_cache, 0, runner->d_k_fa_fp16, runner->d_v_fa_fp16,
+            runner->max_seq_len, runner->head_dim, runner->num_q_heads, runner->num_kv_heads,
+            kTransformerRmsNormEps, WEIGHT_DTYPE_F32) != 0) {
+        std::fprintf(stderr, "transformer_runner_forward_device: layer failed\n");
+        return -1;
+    }
     if (runner->kv_cache != nullptr &&
         kv_cache_advance_len(runner->kv_cache, ctx->num_tokens) != 0) {
         std::fprintf(stderr, "transformer_runner_forward_device: kv_cache_advance_len failed\n");
         return -1;
     }
     // 计算结束后 D2D
-    transformer_runner_copy_output(stream, ctx->d_hidden_out, buffers, runner->hidden_size,
-                                   ctx->num_tokens);
-    CUDA_CHECK(cudaStreamSynchronize(stream));
+    if (transformer_runner_copy_output(stream, ctx->d_hidden_out, buffers, runner->hidden_size,
+                                       ctx->num_tokens) != 0) {
+        return -1;
+    }
+    CUDA_CHECK_RETURN(cudaStreamSynchronize(stream));
     return 0;
 }
 
@@ -645,24 +681,27 @@ extern "C" int transformer_runner_test(TransformerRunner *runner, const float *h
     }
     const size_t hidden_bytes = transformer_col_major_bytes(runner->hidden_size, num_tokens);
     // H2D
-    CUDA_CHECK(cudaMemcpyAsync(buffers->d_hidden, hidden_in_host, hidden_bytes,
-                               cudaMemcpyHostToDevice, stream));
+    CUDA_CHECK_RETURN(cudaMemcpyAsync(buffers->d_hidden, hidden_in_host, hidden_bytes,
+                                      cudaMemcpyHostToDevice, stream));
     // Linear + RoPE + Attention 占位 + FFN
-    transformer_layer_linears_forward_device(
-        stream, runner->cublas_handle, buffers, runner->d_w_input_layernorm,
-        runner->d_w_post_attention_layernorm, runner->d_w_q, runner->d_w_k, runner->d_w_v,
-        runner->d_w_o, runner->d_w_gate, runner->d_w_up, runner->d_w_down, runner->rope_cache,
-        d_pos, runner->kv_cache, 0, runner->d_k_fa_fp16, runner->d_v_fa_fp16, runner->max_seq_len,
-        runner->head_dim, runner->num_q_heads, runner->num_kv_heads, kTransformerRmsNormEps,
-        WEIGHT_DTYPE_F32);
+    if (transformer_layer_linears_forward_device(
+            stream, runner->cublas_handle, buffers, runner->d_w_input_layernorm,
+            runner->d_w_post_attention_layernorm, runner->d_w_q, runner->d_w_k, runner->d_w_v,
+            runner->d_w_o, runner->d_w_gate, runner->d_w_up, runner->d_w_down, runner->rope_cache,
+            d_pos, runner->kv_cache, 0, runner->d_k_fa_fp16, runner->d_v_fa_fp16,
+            runner->max_seq_len, runner->head_dim, runner->num_q_heads, runner->num_kv_heads,
+            kTransformerRmsNormEps, WEIGHT_DTYPE_F32) != 0) {
+        std::fprintf(stderr, "transformer_runner_test: layer failed\n");
+        return -1;
+    }
     if (runner->kv_cache != nullptr && kv_cache_advance_len(runner->kv_cache, num_tokens) != 0) {
         std::fprintf(stderr, "transformer_runner_test: kv_cache_advance_len failed\n");
         return -1;
     }
     // D2H
-    CUDA_CHECK(cudaMemcpyAsync(hidden_out_host, buffers->d_hidden_out, hidden_bytes,
-                               cudaMemcpyDeviceToHost, stream));
-    CUDA_CHECK(cudaStreamSynchronize(stream));
+    CUDA_CHECK_RETURN(cudaMemcpyAsync(hidden_out_host, buffers->d_hidden_out, hidden_bytes,
+                                      cudaMemcpyDeviceToHost, stream));
+    CUDA_CHECK_RETURN(cudaStreamSynchronize(stream));
     return 0;
 }
 

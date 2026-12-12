@@ -101,6 +101,7 @@ inference_engine_me.forward_token_host(engine, 1, kv_cache_len(engine), np.array
 
 3. **`kv_cache_advance_len(3)`**
    全 layer 完成后**只 advance 一次**。这是和 [每层 advance] 的错误做法的分界线。
+   某一层 `transformer_layer_linears_forward_device` 返回 -1 时，这里不会执行，`cache_len` 保持本步开始时的值。错误码约定见 [error_handling.md](../design/error_handling.md)。
 
 4. **`final_norm`**
    用 Model 上的 `d_w_final_norm` 作用在最后一层输出上。

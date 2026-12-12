@@ -71,9 +71,9 @@ static int rope_neox_check_shape(const RopeCosSinCache *cache, int head_dim, int
     return 0;
 }
 
-static void rope_neox_launch_device(cudaStream_t stream, const float *d_input, float *d_output,
-                                    const int *d_pos, int head_dim, int num_heads, int num_tokens,
-                                    int batch, const float *d_cos_sin) {
+static int rope_neox_launch_device(cudaStream_t stream, const float *d_input, float *d_output,
+                                   const int *d_pos, int head_dim, int num_heads, int num_tokens,
+                                   int batch, const float *d_cos_sin) {
     const int es1 = head_dim;
     const int es2 = head_dim * num_heads;
     const int nr = num_heads * num_tokens * batch;
@@ -90,7 +90,8 @@ static void rope_neox_launch_device(cudaStream_t stream, const float *d_input, f
 
     rope_neox_global_cache_kernel<true><<<blocks, threads, 0, stream>>>(
         d_input, d_output, head_dim, num_heads, es1, es2, head_dim, d_pos, d_cos_sin);
-    LAUNCH_CHECK();
+    LAUNCH_CHECK_RETURN();
+    return 0;
 }
 
 // -========================-- 生产（device）--========================-
@@ -117,9 +118,8 @@ extern "C" int rope_neox_forward_device(void *stream, const RopeCosSinCache *cac
         return -1;
     }
 
-    rope_neox_launch_device(s, d_input, d_output, d_pos, head_dim, num_heads, num_tokens, batch,
-                            rope_cossin_cache_device_ptr(cache));
-    return 0;
+    return rope_neox_launch_device(s, d_input, d_output, d_pos, head_dim, num_heads, num_tokens,
+                                   batch, rope_cossin_cache_device_ptr(cache));
 }
 
 // ======================== 仅供 Python 测试 ================================

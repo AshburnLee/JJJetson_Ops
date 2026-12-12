@@ -5,10 +5,10 @@
 
 #include "cuda_utils.h"
 
-extern "C" void kv_cache_append_launch_device(void *stream, const float *d_k, const float *d_v,
-                                              float *d_k_cache, float *d_v_cache, int head_dim,
-                                              int num_kv_heads, int max_seq, int offset,
-                                              int n_tokens);
+extern "C" int kv_cache_append_launch_device(void *stream, const float *d_k, const float *d_v,
+                                             float *d_k_cache, float *d_v_cache, int head_dim,
+                                             int num_kv_heads, int max_seq, int offset,
+                                             int n_tokens);
 
 struct KVCacheLayerBuffers {
     float *d_k = nullptr;
@@ -171,11 +171,13 @@ extern "C" int kv_cache_append_device(void *stream, KVCache *cache, int layer, c
 
     cudaStream_t s = stream != nullptr ? static_cast<cudaStream_t>(stream) : cache->stream;
 
-    kv_cache_append_launch_device(s, d_k, d_v, cache->layers[layer].d_k, cache->layers[layer].d_v,
-                                  cache->head_dim, cache->num_kv_heads, cache->max_seq, offset,
-                                  n_tokens);
+    if (kv_cache_append_launch_device(s, d_k, d_v, cache->layers[layer].d_k,
+                                      cache->layers[layer].d_v, cache->head_dim,
+                                      cache->num_kv_heads, cache->max_seq, offset, n_tokens) != 0) {
+        return -1;
+    }
 
-    CUDA_CHECK(cudaStreamSynchronize(s));
+    CUDA_CHECK_RETURN(cudaStreamSynchronize(s));
     return 0;
 }
 

@@ -709,22 +709,18 @@ int transformer_model_lm_head_forward_device(void *stream, void *cublas_handle,
     const bool f16w = model->weight_dtype == WEIGHT_DTYPE_F16;
     if (model->lm_head_tied) {
         if (f16w) {
-            tied_lm_head_forward_device_f16w(stream, cublas_handle, model->d_embed, d_hidden,
-                                             d_logits, hidden_size, vocab_size, num_tokens);
-        } else {
-            tied_lm_head_forward_device(stream, cublas_handle, model->d_embed, d_hidden, d_logits,
-                                        hidden_size, vocab_size, num_tokens);
+            return tied_lm_head_forward_device_f16w(stream, cublas_handle, model->d_embed, d_hidden,
+                                                    d_logits, hidden_size, vocab_size, num_tokens);
         }
-        return 0;
+        return tied_lm_head_forward_device(stream, cublas_handle, model->d_embed, d_hidden,
+                                           d_logits, hidden_size, vocab_size, num_tokens);
     }
     if (f16w) {
-        untied_lm_head_forward_device_f16w(stream, cublas_handle, model->d_lm_head, d_hidden,
-                                           d_logits, hidden_size, vocab_size, num_tokens);
-    } else {
-        untied_lm_head_forward_device(stream, cublas_handle, model->d_lm_head, d_hidden, d_logits,
-                                      hidden_size, vocab_size, num_tokens);
+        return untied_lm_head_forward_device_f16w(stream, cublas_handle, model->d_lm_head, d_hidden,
+                                                  d_logits, hidden_size, vocab_size, num_tokens);
     }
-    return 0;
+    return untied_lm_head_forward_device(stream, cublas_handle, model->d_lm_head, d_hidden,
+                                         d_logits, hidden_size, vocab_size, num_tokens);
 }
 
 // ======================  test only ========================

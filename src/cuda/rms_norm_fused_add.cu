@@ -54,9 +54,9 @@ static int rms_norm_fused_add_check_shape(int hidden_size, int num_tokens) {
     return 0;
 }
 
-static void rms_norm_fused_add_launch_device(cudaStream_t stream, float *d_input, float *d_residual,
-                                             const float *d_weight, int hidden_size, int num_tokens,
-                                             float epsilon) {
+static int rms_norm_fused_add_launch_device(cudaStream_t stream, float *d_input, float *d_residual,
+                                            const float *d_weight, int hidden_size, int num_tokens,
+                                            float epsilon) {
     const int block_size = hidden_size < CUDA_RMS_NORM_FUSED_ADD_BLOCK_SIZE
                                ? hidden_size
                                : CUDA_RMS_NORM_FUSED_ADD_BLOCK_SIZE;
@@ -73,7 +73,8 @@ static void rms_norm_fused_add_launch_device(cudaStream_t stream, float *d_input
 
     rms_norm_fused_add_kernel<<<blocks, threads, 0, stream>>>(d_input, d_residual, d_weight,
                                                               hidden_size, num_tokens, epsilon);
-    LAUNCH_CHECK();
+    LAUNCH_CHECK_RETURN();
+    return 0;
 }
 
 // -========================-- 生产（device）--========================-
@@ -96,9 +97,8 @@ extern "C" int rms_norm_fused_add_forward_device(void *stream, float *d_input, f
         return -1;
     }
 
-    rms_norm_fused_add_launch_device(s, d_input, d_residual, d_weight, hidden_size, num_tokens,
-                                     epsilon);
-    return 0;
+    return rms_norm_fused_add_launch_device(s, d_input, d_residual, d_weight, hidden_size,
+                                            num_tokens, epsilon);
 }
 
 static __global__ void rms_norm_fused_add_kernel_f16w(float *__restrict__ input,
@@ -162,7 +162,7 @@ extern "C" int rms_norm_fused_add_forward_device_f16w(void *stream, float *d_inp
     rms_norm_fused_add_kernel_f16w<<<blocks, threads, 0, s>>>(d_input, d_residual,
                                                               static_cast<const __half *>(d_weight),
                                                               hidden_size, num_tokens, epsilon);
-    LAUNCH_CHECK();
+    LAUNCH_CHECK_RETURN();
     return 0;
 }
 

@@ -65,7 +65,7 @@ extern "C" int qkv_pack_fp16_forward_device(void *stream, const float *d_src, ui
 #endif
 
     qkv_pack_fp16_kernel<<<blocks, threads, 0, s>>>(d_src, d_dst, head_dim, num_tokens, num_heads);
-    LAUNCH_CHECK();
+    LAUNCH_CHECK_RETURN();
     return 0;
 }
 

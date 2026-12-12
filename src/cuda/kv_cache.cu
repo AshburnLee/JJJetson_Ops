@@ -28,12 +28,12 @@ static __global__ void kv_cache_append_kernel(const float *src_k, const float *s
     dst_v[dst_idx] = src_v[src_idx];
 }
 
-extern "C" void kv_cache_append_launch_device(void *stream, const float *d_k, const float *d_v,
-                                              float *d_k_cache, float *d_v_cache, int head_dim,
-                                              int num_kv_heads, int max_seq, int offset,
-                                              int n_tokens) {
+extern "C" int kv_cache_append_launch_device(void *stream, const float *d_k, const float *d_v,
+                                             float *d_k_cache, float *d_v_cache, int head_dim,
+                                             int num_kv_heads, int max_seq, int offset,
+                                             int n_tokens) {
     if (n_tokens <= 0) {
-        return;
+        return 0;
     }
 
     const cudaStream_t s = static_cast<cudaStream_t>(stream);
@@ -44,7 +44,8 @@ extern "C" void kv_cache_append_launch_device(void *stream, const float *d_k, co
 
     kv_cache_append_kernel<<<blocks, threads, 0, s>>>(
         d_k, d_v, d_k_cache, d_v_cache, head_dim, num_kv_heads, kv_dim, max_seq, offset, n_tokens);
-    LAUNCH_CHECK();
+    LAUNCH_CHECK_RETURN();
+    return 0;
 }
 
 // cache: [head_dim, max_seq, num_kv_heads, 1] float；
@@ -98,7 +99,7 @@ extern "C" int kv_cache_cast_fp16_forward_device(void *stream, const float *d_ca
     const int blocks = (n_out + threads - 1) / threads;
     kv_cache_cast_fp16_kernel<<<blocks, threads, 0, s>>>(d_cache, d_dst, head_dim, max_seq,
                                                          num_kv_heads, num_kv_tokens);
-    LAUNCH_CHECK();
+    LAUNCH_CHECK_RETURN();
     return 0;
 }
 

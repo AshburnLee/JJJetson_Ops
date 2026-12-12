@@ -222,7 +222,30 @@ def test_engine_prefill_decode_and_reset() -> None:
         _cleanup(model, engine, fixture_dir)
 
 
+def test_engine_layer_fail_does_not_advance_kv() -> None:
+    # FA 一次最多 16 个 query。T=17 会在 layer 里校验失败。
+    # 以前 layer 是 void，Engine 收不到失败，照样 advance KV。现在必须停在 cache_len=0。
+    np.random.seed(SEED + 3)
+    model, engine, fixture_dir, _tensors = _setup_model_engine(1)
+    try:
+        t_over = 17
+        hidden = np.asfortranarray(np.random.randn(HIDDEN_SIZE, t_over, 1, 1).astype(np.float32))
+        out = np.zeros_like(hidden)
+        raised = False
+        try:
+            inference_engine_me.forward_hidden_host(engine, t_over, 0, hidden, out)
+        except RuntimeError:
+            raised = True
+        assert raised, "T>FA max should fail the layer, not succeed"
+        assert inference_engine_me.kv_cache_len(engine) == 0
+        assert inference_engine_me.next_pos(engine) == 0
+        print("Passed test_engine_layer_fail_does_not_advance_kv")
+    finally:
+        _cleanup(model, engine, fixture_dir)
+
+
 if __name__ == "__main__":
     test_engine_forward_one_layer_prefill()
     test_engine_forward_two_layer_prefill()
     test_engine_prefill_decode_and_reset()
+    test_engine_layer_fail_does_not_advance_kv()

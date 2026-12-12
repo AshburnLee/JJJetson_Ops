@@ -50,9 +50,8 @@ static int rms_norm_check_shape(int hidden_size, int num_tokens) {
     return 0;
 }
 
-static void rms_norm_launch_device(cudaStream_t stream, const float *d_input, const float *d_weight,
-                                   float *d_output, int hidden_size, int num_tokens,
-                                   float epsilon) {
+static int rms_norm_launch_device(cudaStream_t stream, const float *d_input, const float *d_weight,
+                                  float *d_output, int hidden_size, int num_tokens, float epsilon) {
     const int block_size =
         hidden_size < CUDA_RMS_NORM_BLOCK_SIZE ? hidden_size : CUDA_RMS_NORM_BLOCK_SIZE;
     const dim3 threads(block_size, 1, 1);
@@ -68,7 +67,8 @@ static void rms_norm_launch_device(cudaStream_t stream, const float *d_input, co
 
     rms_norm_kernel<<<blocks, threads, 0, stream>>>(d_input, d_weight, d_output, hidden_size,
                                                     num_tokens, epsilon);
-    LAUNCH_CHECK();
+    LAUNCH_CHECK_RETURN();
+    return 0;
 }
 
 // -========================-- 生产（device）--========================-
@@ -90,8 +90,7 @@ extern "C" int rms_norm_forward_device(void *stream, const float *d_input, const
         return -1;
     }
 
-    rms_norm_launch_device(s, d_input, d_weight, d_output, hidden_size, num_tokens, epsilon);
-    return 0;
+    return rms_norm_launch_device(s, d_input, d_weight, d_output, hidden_size, num_tokens, epsilon);
 }
 
 static __global__ void rms_norm_kernel_f16w(const float *__restrict__ input,
@@ -148,7 +147,7 @@ extern "C" int rms_norm_forward_device_f16w(void *stream, const float *d_input,
     const dim3 blocks(static_cast<unsigned>(num_tokens), 1, 1);
     rms_norm_kernel_f16w<<<blocks, threads, 0, s>>>(d_input, static_cast<const __half *>(d_weight),
                                                     d_output, hidden_size, num_tokens, epsilon);
-    LAUNCH_CHECK();
+    LAUNCH_CHECK_RETURN();
     return 0;
 }
 

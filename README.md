@@ -150,7 +150,11 @@ conda activate cuda-ops
 cd /home/junhui/workspace/moe/JJJetson_Ops
 source .cridential.log
 
-# 22 层产品脚本（E0）。第一个参数必须是拷贝地址。
+# 22 层产品脚本，给出是拷贝地址。默认只采样nvtx 和 cuda
+./scripts/nsys_profile_python.sh --tight-vmem "$JJ_NSYS_WIN_SCP" \
+  python py/run_tinyllama_22layer.py --prompt 介绍你自己 --max-new 64 --max-seq 256 --top-k 1 --seed 0
+
+# 完整的采样
 ./scripts/nsys_profile_python.sh "$JJ_NSYS_WIN_SCP" \
   python py/run_tinyllama_22layer.py --prompt 介绍你自己 --max-new 64 --max-seq 256 --top-k 1 --seed 0
 

@@ -68,7 +68,7 @@ extern "C" int embed_forward_device(void *stream, const float *d_embed, const in
 
     embed_forward_kernel<<<blocks, threads, 0, s>>>(d_embed, d_token_ids, d_hidden, hidden_size,
                                                     num_tokens);
-    LAUNCH_CHECK();
+    LAUNCH_CHECK_RETURN();
     return 0;
 }
 
@@ -108,7 +108,7 @@ extern "C" int embed_forward_device_f16w(void *stream, const void *d_embed, cons
 
     embed_forward_kernel_f16w<<<blocks, threads, 0, s>>>(
         static_cast<const __half *>(d_embed), d_token_ids, d_hidden, hidden_size, num_tokens);
-    LAUNCH_CHECK();
+    LAUNCH_CHECK_RETURN();
     return 0;
 }
 

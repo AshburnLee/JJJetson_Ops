@@ -35,21 +35,18 @@ fa_db::FaDoubleBufferKernelParams fa_make_kernel_params(const FaDoubleBufferShap
     return kparams;
 }
 
-void fa_double_buffer_launch(cudaStream_t stream, const FaDoubleBufferShape *shape, const half *d_q,
-                             const half *d_k, const half *d_v, float *d_dst, float scale) {
+int fa_double_buffer_launch(cudaStream_t stream, const FaDoubleBufferShape *shape, const half *d_q,
+                            const half *d_k, const half *d_v, float *d_dst, float scale) {
     const fa_db::FaDoubleBufferKernelParams kparams = fa_make_kernel_params(shape, scale);
     switch (shape->head_dim) {
     case 32:
-        fa_db::fa_double_buffer_launch_templated<32>(stream, d_q, d_k, d_v, d_dst, kparams);
-        break;
+        return fa_db::fa_double_buffer_launch_templated<32>(stream, d_q, d_k, d_v, d_dst, kparams);
     case 64:
-        fa_db::fa_double_buffer_launch_templated<64>(stream, d_q, d_k, d_v, d_dst, kparams);
-        break;
+        return fa_db::fa_double_buffer_launch_templated<64>(stream, d_q, d_k, d_v, d_dst, kparams);
     case 128:
-        fa_db::fa_double_buffer_launch_templated<128>(stream, d_q, d_k, d_v, d_dst, kparams);
-        break;
+        return fa_db::fa_double_buffer_launch_templated<128>(stream, d_q, d_k, d_v, d_dst, kparams);
     default:
-        break;
+        return -1;
     }
 }
 
@@ -131,10 +128,9 @@ extern "C" int fa_double_buffer_forward_device(void *stream, const FaDoubleBuffe
         return -1;
     }
 
-    fa_double_buffer_launch(
+    return fa_double_buffer_launch(
         static_cast<cudaStream_t>(stream), shape, reinterpret_cast<const half *>(d_q),
         reinterpret_cast<const half *>(d_k), reinterpret_cast<const half *>(d_v), d_dst, scale);
-    return 0;
 }
 
 static FaDoubleBufferShape fa_legacy_test_shape() {

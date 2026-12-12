@@ -161,7 +161,7 @@ destroy_runner
 | `transformer_runner_kv_cache_len(runner)` | int | 当前 `cache_len`（advance 之后） |
 | `transformer_runner_kv_cache_reset(runner)` | void | `cache_len→0`，不 free buffer |
 | `transformer_runner_buffers_get(runner, num_tokens)` | buffers* | 按 T 懒分配 layer workspace（Graph 复用） |
-| `transformer_layer_linears_forward_device(...)` | void | 单层 Pre-LN + FA + FFN；末参 `weight_dtype`（Runner 永远 F32；Engine 跟 Model）；**不** advance_len |
+| `transformer_layer_linears_forward_device(...)` | 0 / -1 | 单层 Pre-LN + FA + FFN；末参 `weight_dtype`（Runner 永远 F32；Engine 跟 Model）；**不** advance_len |
 
 ### `transformer_runner_create` 参数
 
@@ -177,14 +177,16 @@ destroy_runner
 
 ### `transformer_runner_forward_device` 错误
 
-| 条件 | 返回 |
-|------|------|
-| `runner` / `ctx` null | -1 |
-| `ctx->d_pos` null | -1 |
-| `kv_cache_advance_len` 失败（如超 `max_seq`） | -1 |
-| 成功 | 0（末尾 `cudaStreamSynchronize`） |
+生产路径只认 `int`：成功 0，失败 -1。layer 失败时 **不会** `advance_len`。详见 [error_handling.md](../design/error_handling.md)。
 
-Layer 内算子失败：`transformer_layer_linears_forward_device` 打 stderr 后 **return**（void），但 runner 仍可能 advance_len——当前测试路径假定 layer 成功。
+~~~
+条件                                      返回
+runner / ctx 为空                           -1
+ctx->d_pos 为空                             -1
+layer 内 Linear / RoPE / FA / RMSNorm 失败  -1（cache_len 不变）
+kv_cache_advance_len 失败                   -1
+成功                                        0（末尾 cudaStreamSynchronize）
+~~~
 
 ---
 

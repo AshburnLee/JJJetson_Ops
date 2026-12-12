@@ -182,17 +182,17 @@ extern "C" int sampler_top_p_device(void *stream, const float *d_logits, int voc
     int *d_indices = nullptr;
     // TODO(perf-topp): 每 call 分配 probs/indices；生产改 session 级 workspace 复用或 fused kernel
     // 无 scratch
-    CUDA_CHECK(cudaMallocAsync(&d_probs, n_bytes, s));
-    CUDA_CHECK(cudaMallocAsync(&d_indices, i_bytes, s));
+    CUDA_CHECK_RETURN(cudaMallocAsync(&d_probs, n_bytes, s));
+    CUDA_CHECK_RETURN(cudaMallocAsync(&d_indices, i_bytes, s));
 
     // TODO(perf-topp): launch config <<<1,1>>>；见 sampler_top_p_kernel 内注释
     sampler_top_p_kernel<<<1, 1, 0, s>>>(d_logits, vocab_size, top_p, temperature, top_k, seed,
                                          d_probs, d_indices, d_out_token);
-    LAUNCH_CHECK();
+    LAUNCH_CHECK_RETURN();
 
-    CUDA_CHECK(cudaFreeAsync(d_probs, s));
-    CUDA_CHECK(cudaFreeAsync(d_indices, s));
-    CUDA_CHECK(cudaStreamSynchronize(s));
+    CUDA_CHECK_RETURN(cudaFreeAsync(d_probs, s));
+    CUDA_CHECK_RETURN(cudaFreeAsync(d_indices, s));
+    CUDA_CHECK_RETURN(cudaStreamSynchronize(s));
     return 0;
 }
 

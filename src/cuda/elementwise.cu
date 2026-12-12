@@ -43,8 +43,8 @@ static int elementwise_check_n_elem(int n_elem) {
 }
 
 template <typename Op>
-static void elementwise_binary_launch(cudaStream_t stream, const float *d_a, const float *d_b,
-                                      float *d_out, int n_elem) {
+static int elementwise_binary_launch(cudaStream_t stream, const float *d_a, const float *d_b,
+                                     float *d_out, int n_elem) {
     const int threads = CUDA_ELEMENTWISE_BLOCK_SIZE;
     const int blocks = (n_elem + threads - 1) / threads;
 
@@ -55,7 +55,8 @@ static void elementwise_binary_launch(cudaStream_t stream, const float *d_a, con
 #endif
 
     elementwise_binary_kernel<Op><<<blocks, threads, 0, stream>>>(d_a, d_b, d_out, n_elem);
-    LAUNCH_CHECK();
+    LAUNCH_CHECK_RETURN();
+    return 0;
 }
 
 static int elementwise_binary_launch_op(void *stream, ElementwiseBinaryOp op, const float *d_a,
@@ -76,23 +77,18 @@ static int elementwise_binary_launch_op(void *stream, ElementwiseBinaryOp op, co
 
     switch (op) {
     case ELEMENTWISE_ADD:
-        elementwise_binary_launch<ElementwiseAddOp>(s, d_a, d_b, d_out, n_elem);
-        break;
+        return elementwise_binary_launch<ElementwiseAddOp>(s, d_a, d_b, d_out, n_elem);
     case ELEMENTWISE_SUB:
-        elementwise_binary_launch<ElementwiseSubOp>(s, d_a, d_b, d_out, n_elem);
-        break;
+        return elementwise_binary_launch<ElementwiseSubOp>(s, d_a, d_b, d_out, n_elem);
     case ELEMENTWISE_MUL:
-        elementwise_binary_launch<ElementwiseMulOp>(s, d_a, d_b, d_out, n_elem);
-        break;
+        return elementwise_binary_launch<ElementwiseMulOp>(s, d_a, d_b, d_out, n_elem);
     case ELEMENTWISE_DIV:
-        elementwise_binary_launch<ElementwiseDivOp>(s, d_a, d_b, d_out, n_elem);
-        break;
+        return elementwise_binary_launch<ElementwiseDivOp>(s, d_a, d_b, d_out, n_elem);
     default:
         std::fprintf(stderr, "elementwise_binary_forward_device: unknown op=%d\n",
                      static_cast<int>(op));
         return -1;
     }
-    return 0;
 }
 
 extern "C" int elementwise_binary_forward_device(void *stream, ElementwiseBinaryOp op,

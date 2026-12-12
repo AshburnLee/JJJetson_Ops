@@ -124,8 +124,10 @@ layer 内 transformer_layer_linears_forward_device:
   [7] O Linear + Pre-FFN + FFN + Post-FFN add
 
 layer 外 transformer_runner_forward_device / test:
-  [8] kv_cache_advance_len(T)          ← cache_len += T
+  [8] 仅当 layer 返回 0 时 kv_cache_advance_len(T)   ← cache_len += T
 ~~~
+
+layer 返回 -1 时跳过 [8]。错误码见 [error_handling.md](error_handling.md)。
 
 ---
 
